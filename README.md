@@ -6,6 +6,8 @@ reader-by-ear is a personal web player that reads your Readwise Reader Inbox alo
 
 > Status: planning. See [docs/SPEC.md](docs/SPEC.md) for the first-version spec.
 
+The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the screen locked.
+
 ## Goals
 
 - Clear your Reader Inbox hands-free, for example while doing chores.

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>reader-by-ear · Playback test</title>
+  <link rel="stylesheet" href="./player.css">
+  <script src="./player.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>reader-by-ear</h1>
+      <p>Start playback, then lock your screen. Listen for the tone to change as the player moves through the two sample articles.</p>
+    </header>
+    <section aria-labelledby="episode">
+      <h2 id="episode">First sample article</h2>
+      <p id="part">Title</p>
+      <audio id="player" controls preload="metadata" aria-label="Sample audio"></audio>
+      <p id="position">0:00</p>
+      <div class="actions">
+        <button id="next" type="button">Next article</button>
+        <button id="restart" type="button">Restart test</button>
+      </div>
+      <p id="status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>
