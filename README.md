@@ -17,7 +17,7 @@ The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the sc
 ## Scope of the first version
 
 - Readwise Reader only. Anything in the Inbox is playable, including RSS and newsletters. No tagging or queueing is needed.
-- Text-to-speech is generated through OpenRouter.
+- Text-to-speech starts with Google Cloud WaveNet and a configurable voice for each language.
 - Audio is stored in private object storage and played in a mobile web player.
 
 Support for other sources is intentionally out of scope. If you want that, reuse the code in a separate project.
