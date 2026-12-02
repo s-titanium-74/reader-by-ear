@@ -35,9 +35,9 @@ If an article has no summary, "Jump to full text" is disabled or ignored.
 ## 5. Implementation candidates
 
 - A Cloudflare Worker fetches Inbox articles from the Reader API.
-- Text-to-speech is generated via OpenRouter, behind a single provider-agnostic function (text, language, voice settings in; audio out). The model and voice are configuration.
+- Text-to-speech starts with Google Cloud WaveNet, behind a single provider-agnostic function that takes text, language, and voice settings and returns audio. The server configures the provider and model, with independent voice settings for Japanese and English. See [Phase 1](PHASE-1.md) for defaults.
 - Long texts are split into sentence-sized chunks that fit the model's input limit, then played back-to-back.
-- Audio is stored in private R2 and reused, so an article is never synthesized twice.
+- Audio is stored in private R2 and reused for the same article part and synthesis settings. A voice change takes effect the next time the episode is loaded.
 - The summary comes from Reader. Each episode is stored as separate title, summary and body audio files, and the player plays them as one episode.
 - Playback position is stored as `part:seconds`, for example `body:132`.
 - Podcast RSS delivery and headset button integration are optional in the first version.
