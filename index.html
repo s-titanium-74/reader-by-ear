@@ -18,11 +18,33 @@
       <div class="actions">
         <button id="later" type="button" disabled>Later</button>
         <button id="archive" type="button" disabled>Skip and archive</button>
-        <button id="jump" type="button" disabled>Jump to full text</button>
+        <a id="open-reader" target="_blank" rel="noopener noreferrer" hidden>Open in Reader</a>
         <button id="pause" type="button" disabled>Pause</button>
         <button id="retry" type="button" hidden>Retry</button>
       </div>
       <p id="status" role="status">Loading Inbox…</p>
+      <p id="skipped" role="status" hidden></p>
+      <details id="skipped-articles" hidden>
+        <summary>Open skipped articles in Reader</summary>
+        <ul id="skipped-links"></ul>
+      </details>
+      <details class="playback-settings">
+        <summary>Playback settings</summary>
+        <form id="playback-settings">
+          <label for="summary-language">Summary language</label>
+          <select id="summary-language">
+            <option value="auto">Match article</option>
+            <option value="ja-JP">日本語</option>
+            <option value="en-US">English</option>
+          </select>
+          <label for="voice-ja">Japanese voice</label>
+          <select id="voice-ja"><option value="">Default</option></select>
+          <label for="voice-en">English voice</label>
+          <select id="voice-en"><option value="">Default</option></select>
+          <button type="submit">Save for next article</button>
+          <p id="settings-status" role="status" hidden></p>
+        </form>
+      </details>
     </section>
   </main>
 </body>

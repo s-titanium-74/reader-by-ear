@@ -16,9 +16,9 @@ The Worker serves the player, reads the Inbox, and streams WaveNet MP3 from priv
 | `ACCESS_OWNER_EMAIL` | The same email address as in the Access Allow policy |
 | `READWISE_TOKEN` | Readwise access token |
 | `GOOGLE_SERVICE_ACCOUNT` | Google service-account credential JSON |
-| `GOOGLE_CLOUD_PROJECT` | Google Cloud project ID used for WaveNet billing |
-| `TTS_VOICE_JA` | Optional, defaults to `ja-JP-Wavenet-C` |
-| `TTS_VOICE_EN` | Optional, defaults to `en-US-Wavenet-D` |
+| `GOOGLE_CLOUD_PROJECT` | Google Cloud project ID used for text-to-speech billing |
+| `TTS_VOICE_JA` | Optional, defaults to `ja-JP-Chirp3-HD-Charon` |
+| `TTS_VOICE_EN` | Optional, defaults to `en-US-Chirp3-HD-Charon` |
 
 ## Verify the deployment
 

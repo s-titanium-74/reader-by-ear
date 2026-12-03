@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, jwksCache, jwtVerify } from 'jose';
 import { prepareEpisode, serveAudio } from './audio.js';
+import { playbackPreferences } from './preferences.js';
 import { getArticle, getInbox, moveArticle, RequestError } from './reader.js';
 
 const privateHeaders = { 'Cache-Control': 'private, no-store' };
@@ -36,7 +37,7 @@ export default {
   async fetch(request, env) {
     if (!await isOwner(request, env)) return errorResponse(403, 'Owner sign-in required.');
 
-    const { pathname } = new URL(request.url);
+    const { pathname, searchParams } = new URL(request.url);
     if (!pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
       if (request.method === 'GET' && pathname === '/api/inbox') {
@@ -46,7 +47,12 @@ export default {
       const episode = /^\/api\/episodes\/([a-zA-Z0-9_-]+)$/.exec(pathname);
       if (episode && request.method === 'GET') {
         const article = await getArticle(env.READWISE_TOKEN, episode[1]);
-        const manifest = await prepareEpisode(article, env);
+        const preferences = playbackPreferences({
+          summaryLanguage: searchParams.get('summaryLanguage'),
+          voiceJa: searchParams.get('voiceJa'),
+          voiceEn: searchParams.get('voiceEn'),
+        });
+        const manifest = await prepareEpisode(article, env, preferences);
         return Response.json(manifest, { headers: privateHeaders });
       }
       if (episode && request.method === 'PATCH') {

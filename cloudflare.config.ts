@@ -12,6 +12,7 @@ export default defineConfig({
     env: {
       ASSETS: bindings.assets(),
       AUDIO: bindings.r2({ name: 'reader-by-ear-audio' }),
+      AI: bindings.ai(),
     },
     observability: { enabled: true, traces: { enabled: true } },
   },

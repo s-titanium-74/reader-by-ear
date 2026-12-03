@@ -1,18 +1,22 @@
+import { hash } from './hash.js';
 import { RequestError } from './reader.js';
-import { createSynthesizer, splitText, voiceSettings } from './tts.js';
+import { getNarrationSummary } from './summary.js';
+import { createSynthesizer, detectLanguage, splitText, voiceSettings } from './tts.js';
 
-const encoder = new TextEncoder();
+export async function prepareEpisode(article, env, preferences) {
+  const articleLanguage = detectLanguage(article.body || article.summary || article.title);
+  const requestedLanguage = preferences.summaryLanguage === 'auto' ? articleLanguage : preferences.summaryLanguage;
+  const summary = await getNarrationSummary(article, requestedLanguage, env);
+  const details = { id: article.id, title: article.title, readerUrl: article.readerUrl, summarySource: summary.source };
+  if (!summary.text) return { ...details, version: null, tracks: [] };
 
-async function hash(value) {
-  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(JSON.stringify(value)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-}
-
-export async function prepareEpisode(article, env) {
-  const settings = voiceSettings(article.body, env);
+  const summaryLanguage = summary.source === 'reader' ? detectLanguage(summary.text) : requestedLanguage;
+  const settingsFor = language => voiceSettings(language, env, language === 'ja-JP' ? preferences.voiceJa : preferences.voiceEn);
+  const partSettings = { title: settingsFor(articleLanguage), summary: settingsFor(summaryLanguage) };
   const tracks = [];
-  for (const part of ['title', 'summary', 'body']) {
-    const chunks = splitText(article[part], settings.language);
+  for (const [part, text] of [['title', article.title], ['summary', summary.text]]) {
+    const settings = partSettings[part];
+    const chunks = splitText(text, settings.language);
     for (const [chunk, text] of chunks.entries()) {
       const key = await hash([article.id, part, chunk, text, settings]);
       tracks.push({ part, chunk, text, key });
@@ -22,14 +26,13 @@ export async function prepareEpisode(article, env) {
   const version = await hash(tracks.map(track => track.key));
   const sourceKey = `episodes/${version}.json`;
   if (!await env.AUDIO.head(sourceKey)) {
-    await env.AUDIO.put(sourceKey, JSON.stringify({ tracks, settings }), {
+    await env.AUDIO.put(sourceKey, JSON.stringify({ tracks, partSettings }), {
       onlyIf: { etagDoesNotMatch: '*' },
     });
   }
 
   return {
-    id: article.id,
-    title: article.title,
+    ...details,
     version,
     tracks: tracks.map(({ part, chunk }, index) => ({
       part,
@@ -52,13 +55,14 @@ function byteRange(header, size) {
 export async function serveAudio(request, env, version, index) {
   const source = await env.AUDIO.get(`episodes/${version}.json`);
   if (!source) throw new RequestError(404, 'This episode is unavailable. Reload the player.');
-  const { tracks, settings } = await source.json();
+  const { tracks, partSettings, settings: legacySettings } = await source.json();
   const track = tracks[index];
-  if (!track) throw new RequestError(404, 'This audio chunk does not exist.');
+  if (!track || track.part === 'body') throw new RequestError(404, 'This audio chunk does not exist.');
 
   const key = `audio/${track.key}.mp3`;
   let metadata = await env.AUDIO.head(key);
   if (!metadata && request.method === 'GET') {
+    const settings = partSettings?.[track.part] ?? legacySettings;
     const synthesize = createSynthesizer(env);
     const { bytes, mediaType } = await synthesize(track.text, settings.language, settings);
     metadata = await env.AUDIO.put(key, bytes, {

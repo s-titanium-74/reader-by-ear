@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { exportJWK, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
-import { splitText, voiceSettings } from '../src/tts.js';
+import { createSynthesizer, detectLanguage, splitText, voiceSettings } from '../src/tts.js';
 import worker from '../src/worker.js';
 
 test('chunking keeps sentence boundaries and preserves a long article and Unicode', () => {
@@ -11,8 +11,34 @@ test('chunking keeps sentence boundaries and preserves a long article and Unicod
   const chunks = splitText(long, 'ja-JP');
   assert.equal(chunks.join(''), long);
   assert.ok(chunks.every(chunk => Buffer.byteLength(chunk, 'utf8') <= 5_000));
-  assert.equal(voiceSettings('日本語の文章です。Phase 2', {}).voice, 'ja-JP-Wavenet-C');
-  assert.equal(voiceSettings('An English article that mentions 日本語.', {}).voice, 'en-US-Wavenet-D');
+  assert.equal(detectLanguage('日本語の文章です。Phase 2'), 'ja-JP');
+  assert.equal(detectLanguage('An English article that mentions 日本語.'), 'en-US');
+  assert.equal(voiceSettings('ja-JP', {}).voice, 'ja-JP-Chirp3-HD-Charon');
+  assert.equal(voiceSettings('en-US', {}).voice, 'en-US-Chirp3-HD-Charon');
+});
+
+test('Chirp retries a rejected long sentence with shorter sentences and the same voice', async t => {
+  const first = '図書館では必要な資料を整理して、利用者が情報を見つけやすくします';
+  const long = Array(4).fill(first).join('、') + '。';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    requests.push(JSON.parse(options.body));
+    if (requests.length === 1) {
+      return Response.json({ error: { message: 'This request contains sentences that are too long.' } }, { status: 400 });
+    }
+    return Response.json({ audioContent: 'AQID' });
+  });
+  const synthesize = createSynthesizer({}, async () => 'token');
+  const settings = voiceSettings('ja-JP', {}, 'Vindemiatrix');
+  assert.deepEqual((await synthesize(long, 'ja-JP', settings)).bytes, Uint8Array.of(1, 2, 3));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].input.text, long);
+  assert.deepEqual(requests[1].voice, requests[0].voice);
+  const repaired = requests[1].input.text;
+  const sentences = repaired.split('。').filter(sentence => sentence.trim());
+  assert.ok(sentences.length > 1 && sentences.every(sentence => Buffer.byteLength(sentence + '。') <= 180));
+  const prose = text => text.replace(/[、。\s]/gu, '');
+  assert.equal(prose(repaired), prose(long));
 });
 
 function mockBucket() {
@@ -64,6 +90,7 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   let applyUpdate = true;
   const older = {
     id: 'older',
+    url: 'https://read.readwise.io/read/older',
     title: 'Old article',
     location: 'new',
     summary: 'A summary.',
@@ -73,6 +100,7 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   const newer = {
     ...older,
     id: 'newer',
+    url: 'https://publisher.example.test/newer',
     title: 'New article',
     summary: '  \n ',
     last_moved_at: '2026-12-02T00:00:00Z',
@@ -146,8 +174,20 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
 
   const first = await (await invoke('/api/episodes/older')).json();
   const second = await (await invoke('/api/episodes/newer')).json();
-  assert.deepEqual(first.tracks.map(track => track.part), ['title', 'summary', 'body']);
-  assert.deepEqual(second.tracks.map(track => track.part), ['title', 'body']);
+  assert.equal(first.readerUrl, older.url);
+  assert.equal(first.summarySource, 'reader');
+  assert.deepEqual(first.tracks.map(track => track.part), ['title', 'summary']);
+  assert.equal(second.readerUrl, 'https://read.readwise.io/new/read/newer');
+  assert.equal(second.summarySource, 'none');
+  assert.deepEqual(second.tracks, []);
+  assert.equal(googleInputs.length, 0);
+  const legacy = 'a'.repeat(64);
+  await env.AUDIO.put(`episodes/${legacy}.json`, JSON.stringify({
+    tracks: [{ part: 'body', key: 'legacy', text: 'A previously cached article body.' }],
+  }));
+  assert.equal((await invoke(`/api/audio/${legacy}/0`)).status, 404);
+  await env.AUDIO.put('audio/legacy.mp3', audio);
+  assert.equal((await invoke(`/api/audio/${legacy}/0`)).status, 404);
   assert.equal(googleInputs.length, 0);
   const { url } = first.tracks.at(-1);
   assert.equal((await invoke(url, '')).status, 403);
@@ -160,12 +200,99 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   assert.equal((await invoke(url, ownerToken, { method: 'HEAD' })).headers.get('Content-Length'), '5');
   assert.equal((await invoke(url, ownerToken, { headers: { Range: 'bytes=25-' } })).status, 416);
   assert.equal(googleInputs.length, 2);
-  assert.equal(googleInputs[1].input.text, 'English body & entities.');
+  assert.equal(googleInputs[1].input.text, 'A summary.');
+  assert.equal(googleInputs[1].voice.name, 'en-US-Chirp3-HD-Charon');
+  assert.deepEqual(googleInputs[1].audioConfig, { audioEncoding: 'MP3' });
   env.TTS_VOICE_EN = 'en-US-Wavenet-F';
   const changed = await (await invoke('/api/episodes/older')).json();
   assert.notEqual(changed.tracks.at(-1).url, url);
   assert.equal((await invoke(changed.tracks.at(-1).url)).status, 200);
   assert.equal(googleInputs.at(-1).voice.name, 'en-US-Wavenet-F');
+  assert.equal(googleInputs.at(-1).audioConfig.speakingRate, 1);
+  await env.AUDIO.put(`episodes/${legacy}.json`, JSON.stringify({
+    tracks: [{ part: 'summary', key: 'legacy-summary', text: 'An older summary.' }],
+    settings: voiceSettings('en-US', { TTS_VOICE_EN: 'en-US-Wavenet-D' }),
+  }));
+  assert.equal((await invoke(`/api/audio/${legacy}/0`)).status, 200);
+  assert.equal(googleInputs.at(-1).voice.name, 'en-US-Wavenet-D');
+
+  const inferences = [];
+  env.AI = {
+    async run(model, options) {
+      inferences.push({ model, input: JSON.parse(options.messages[1].content), options });
+      return { choices: [{ message: { content: '{"types":["news","analysis"],"summary":"Generated summary."}' } }] };
+    },
+  };
+  older.html_content = `<p>${'Long English article. '.repeat(12_000)}The end.</p>`;
+  const generated = await (await invoke('/api/episodes/older')).json();
+  assert.equal(generated.summarySource, 'generated');
+  assert.deepEqual(generated.tracks.map(track => track.part), ['title', 'summary']);
+  assert.equal(inferences.length, 1);
+  assert.equal(inferences[0].model, '@cf/openai/gpt-oss-120b');
+  assert.match(inferences[0].input.body, /^Long English article\..*\[Part of the article was omitted for length\.\].*The end\.$/s);
+  assert.equal(inferences[0].input.language, 'English');
+  assert.equal((await (await invoke('/api/episodes/older')).json()).version, generated.version);
+  assert.equal(inferences.length, 1);
+  const beforePrefetch = googleInputs.length;
+  for (const track of generated.tracks) {
+    assert.equal((await invoke(track.url, ownerToken, { headers: { Range: 'bytes=0-0' } })).status, 206);
+  }
+  // The title may reuse previously generated audio; the summary uses the generated prose.
+  assert.deepEqual(googleInputs.slice(beforePrefetch).map(input => input.input.text), ['Old article', 'Generated summary.']);
+
+  env.SUMMARY_MODEL = '@cf/openai/gpt-oss-20b';
+  await invoke('/api/episodes/older');
+  assert.equal(inferences.at(-1).model, env.SUMMARY_MODEL);
+  older.html_content = '<p>A changed article.</p>';
+  await invoke('/api/episodes/older');
+  assert.equal(inferences.length, 3);
+
+  older.html_content = '';
+  assert.equal((await (await invoke('/api/episodes/older')).json()).summarySource, 'reader');
+  assert.equal(inferences.length, 3);
+  older.html_content = '<p>Yet another revision.</p>';
+  env.SUMMARY_TIMEOUT_MS = 5;
+  env.AI.run = () => new Promise(() => {});
+  assert.equal((await (await invoke('/api/episodes/older')).json()).summarySource, 'reader');
+  env.AI.run = async () => ({ response: 'Invalid JSON' });
+  assert.equal((await (await invoke('/api/episodes/newer')).json()).summarySource, 'none');
+  newer.html_content = '<p>日本語の本文で、要約の言語を確認します。</p>';
+  env.AI.run = async () => ({ response: { types: ['news'], summary: 'This is the wrong language.' } });
+  assert.equal((await (await invoke('/api/episodes/newer')).json()).summarySource, 'none');
+  newer.html_content = '<p>English body.</p>';
+  env.AI.run = async () => ({ response: { types: ['release'], summary: 'It works again.' } });
+  assert.equal((await (await invoke('/api/episodes/newer')).json()).summarySource, 'generated');
+
+  const requestedLanguages = [];
+  env.AI.run = async (_model, options) => {
+    const { language } = JSON.parse(options.messages[1].content);
+    requestedLanguages.push(language);
+    return { response: { types: ['news'], summary: language === 'Japanese' ? '日本語にした要約です。' : 'Translated summary.' } };
+  };
+  const localized = await (await invoke('/api/episodes/newer?summaryLanguage=ja-JP&voiceJa=Kore&voiceEn=Orus')).json();
+  assert.equal(localized.summarySource, 'generated');
+  for (const track of localized.tracks) assert.equal((await invoke(track.url)).status, 200);
+  assert.deepEqual(googleInputs.slice(-2).map(input => [input.input.text, input.voice.name]), [
+    ['New article', 'en-US-Chirp3-HD-Orus'],
+    ['日本語にした要約です。', 'ja-JP-Chirp3-HD-Kore'],
+  ]);
+  const newVoice = await (await invoke('/api/episodes/newer?summaryLanguage=ja-JP&voiceJa=Aoede&voiceEn=Orus')).json();
+  assert.notEqual(newVoice.version, localized.version);
+  assert.equal((await invoke(newVoice.tracks[1].url)).status, 200);
+  assert.equal(googleInputs.at(-1).voice.name, 'ja-JP-Chirp3-HD-Aoede');
+  assert.deepEqual(requestedLanguages, ['Japanese']);
+  assert.equal((await (await invoke('/api/episodes/newer?summaryLanguage=ja-JP&voiceJa=Kore&voiceEn=Orus')).json()).version, localized.version);
+
+  newer.html_content = '<p>日本語の記事本文です。</p>';
+  const english = await (await invoke('/api/episodes/newer?summaryLanguage=en-US&voiceEn=Puck')).json();
+  assert.equal((await invoke(english.tracks[1].url)).status, 200);
+  assert.equal(googleInputs.at(-1).voice.name, 'en-US-Chirp3-HD-Puck');
+  assert.deepEqual(requestedLanguages, ['Japanese', 'English']);
+  env.AI.run = async () => ({ response: 'Invalid JSON' });
+  const fallback = await (await invoke('/api/episodes/older?summaryLanguage=ja-JP&voiceEn=Orus')).json();
+  assert.equal(fallback.summarySource, 'reader');
+  assert.equal((await invoke(fallback.tracks[1].url)).status, 200);
+  assert.equal(googleInputs.at(-1).voice.name, 'en-US-Chirp3-HD-Orus');
 
   const move = (id, location, token = ownerToken) => invoke(`/api/episodes/${id}`, token, {
     method: 'PATCH',
