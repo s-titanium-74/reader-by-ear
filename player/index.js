@@ -7,7 +7,10 @@ const title = document.querySelector('#episode');
 const partLabel = document.querySelector('#part');
 const position = document.querySelector('#position');
 const status = document.querySelector('#status');
-const nextButton = document.querySelector('#next');
+const laterButton = document.querySelector('#later');
+const archiveButton = document.querySelector('#archive');
+const jumpButton = document.querySelector('#jump');
+const pauseButton = document.querySelector('#pause');
 const retryButton = document.querySelector('#retry');
 const mediaSession = navigator.mediaSession;
 
@@ -19,13 +22,19 @@ let offsetToSeek = null;
 let partStart = 0;
 let selection = 0;
 let retry;
-let nextEpisodeWarm;
-let nextAudioWarm;
 let wantsPlayback = false;
+let moving = false;
 const manifests = new Map();
+const warmingEpisodes = new Set();
+const warmedTracks = new Map();
 
-async function requestJson(path) {
-  const response = await fetch(path, { headers: { Accept: 'application/json' } });
+async function requestJson(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { Accept: 'application/json', ...options.headers },
+  }).catch(() => {
+    throw new Error('The player could not connect. Retry.');
+  });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
     if (response.status === 401 || response.status === 403 || response.redirected) {
@@ -74,7 +83,7 @@ function clearPosition() {
 
 function savePosition() {
   const track = episode?.tracks[trackIndex];
-  if (!track || audio.ended) return;
+  if (!track) return;
   const chunkSeconds = currentOffset();
   try {
     localStorage.setItem(storageKey, JSON.stringify({
@@ -109,17 +118,26 @@ function setMediaAction(action, handler) {
   }
 }
 
-function updateNext() {
-  nextButton.disabled = episodeIndex < 0 || episodeIndex + 1 >= inbox.length;
-  setMediaAction('nexttrack', nextButton.disabled ? null : nextEpisode);
+function updateActions(item = episode) {
+  const track = episode?.tracks[trackIndex];
+  const canMove = Boolean(item) && !moving;
+  laterButton.disabled = !canMove;
+  archiveButton.disabled = !canMove;
+  pauseButton.disabled = moving || !track;
+  jumpButton.disabled = moving || !track || track.part === 'body'
+    || !episode.tracks.some(track => track.part === 'summary');
+  audio.controls = !moving;
+  setMediaAction('nexttrack', canMove ? archiveCurrent : null);
 }
 
 function playCurrent() {
+  if (moving || trackIndex < 0) return;
   wantsPlayback = true;
-  if (trackIndex < 0) return;
+  if (!audio.hasAttribute('src')) return;
   const playingSelection = selection;
   audio.play().catch(error => {
-    if (selection !== playingSelection || error.name === 'AbortError' || audio.error) return;
+    if (selection !== playingSelection || moving || retry || error.name === 'AbortError' || audio.error) return;
+    wantsPlayback = false;
     showStatus('Playback could not start. Press Play to continue.');
   });
 }
@@ -127,6 +145,7 @@ function playCurrent() {
 function pauseCurrent() {
   wantsPlayback = false;
   audio.pause();
+  savePosition();
 }
 
 function stopTrack() {
@@ -141,27 +160,31 @@ function stopTrack() {
   if (mediaSession) mediaSession.playbackState = 'none';
 }
 
-async function warmAudio(track) {
-  const response = await fetch(track.url, { headers: { Range: 'bytes=0-0' } });
-  if (!response.ok || response.redirected) throw new Error('Audio is unavailable.');
-  await response.arrayBuffer();
+function warmTrack(track) {
+  if (!warmedTracks.has(track.url)) {
+    const done = fetch(track.url, {
+      headers: { Range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(45_000),
+    }).then(async response => {
+      if (!response.ok || response.redirected || response.status !== 206) {
+        await response.body?.cancel();
+        throw new Error('Audio is unavailable.');
+      }
+      await response.arrayBuffer();
+    }).catch(() => {
+      warmedTracks.delete(track.url);
+    });
+    warmedTracks.set(track.url, done);
+  }
+  return warmedTracks.get(track.url);
 }
 
 async function selectTrack(index, start = 0, offset = 0) {
   const track = episode.tracks[index];
   const selected = ++selection;
-  const warm = nextAudioWarm?.url === track.url ? nextAudioWarm.done : undefined;
-  if (warm) {
-    showStatus('Preparing audio…');
-    await warm;
-  }
-  if (selected !== selection) return;
-
   trackIndex = index;
   partStart = start;
   offsetToSeek = offset;
-  audio.src = track.url;
-  audio.load();
   audio.hidden = false;
   partLabel.hidden = false;
   position.hidden = false;
@@ -169,34 +192,40 @@ async function selectTrack(index, start = 0, offset = 0) {
   showStatus('Preparing audio…');
   showPosition();
   savePosition();
+  updateActions();
 
   if (mediaSession && typeof MediaMetadata === 'function') {
     mediaSession.metadata = new MediaMetadata({ title: episode.title, artist: partNames[track.part] });
   }
+  const warm = warmedTracks.get(track.url);
+  if (warm) {
+    audio.removeAttribute('src');
+    audio.load();
+    await warm;
+  }
+  if (selected !== selection) return;
+  audio.src = track.url;
+  audio.load();
   if (wantsPlayback) playCurrent();
 }
 
 async function selectEpisode(index, play = false, saved) {
   const selected = ++selection;
   const item = inbox[index];
-  const warm = nextEpisodeWarm?.id === item.id ? nextEpisodeWarm.done : undefined;
   stopTrack();
   wantsPlayback = play;
   episode = undefined;
   episodeIndex = index;
-  nextEpisodeWarm = undefined;
-  nextAudioWarm = undefined;
   title.textContent = item.title;
-  updateNext();
+  updateActions();
   showStatus('Loading article…');
 
   let manifest;
   try {
-    await warm;
-    if (selected !== selection) return;
     manifest = await getEpisode(item.id);
   } catch (error) {
     if (selected === selection) {
+      updateActions(item);
       showStatus(error.message, () => selectEpisode(index, play, saved));
     }
     return;
@@ -215,10 +244,66 @@ async function selectEpisode(index, play = false, saved) {
   }
 }
 
-function nextEpisode() {
-  if (episode?.tracks[trackIndex] && !audio.ended) savePosition();
-  if (episodeIndex + 1 < inbox.length) {
-    void selectEpisode(episodeIndex + 1, wantsPlayback);
+async function moveCurrent(location, play = wantsPlayback || !audio.paused) {
+  const item = inbox[episodeIndex];
+  if (moving || archiveButton.disabled || !item) return;
+  moving = true;
+  pauseCurrent();
+  updateActions();
+  showStatus(location === 'later' ? 'Moving to Later…' : 'Archiving…');
+  try {
+    const moved = await requestJson(`/api/episodes/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ location }),
+    });
+    if (moved.location !== location) throw new Error('The player could not confirm the move. Retry.');
+  } catch (error) {
+    moving = false;
+    updateActions(item);
+    showStatus(error.message, () => moveCurrent(location, play));
+    return;
+  }
+
+  moving = false;
+  manifests.delete(item.id);
+  for (const track of episode?.tracks ?? []) warmedTracks.delete(track.url);
+  inbox.splice(episodeIndex, 1);
+  clearPosition();
+  if (episodeIndex < inbox.length) {
+    await selectEpisode(episodeIndex, play);
+    return;
+  }
+
+  ++selection;
+  stopTrack();
+  episode = undefined;
+  title.textContent = 'Reader Inbox';
+  updateActions();
+  showStatus('You reached the end of the Inbox.');
+}
+
+function archiveCurrent() {
+  void moveCurrent('archive');
+}
+
+function jumpToBody() {
+  if (jumpButton.disabled) return;
+  void selectTrack(episode.tracks.findIndex(track => track.part === 'body'));
+}
+
+async function warmEpisode(item) {
+  warmingEpisodes.add(item.id);
+  try {
+    const manifest = await getEpisode(item.id);
+    for (const track of manifest.tracks) {
+      if (inbox.indexOf(item) <= episodeIndex) break;
+      await warmTrack(track);
+    }
+  } catch {
+    // Playback can retry a manifest that failed to prefetch.
+  } finally {
+    warmingEpisodes.delete(item.id);
   }
 }
 
@@ -226,15 +311,10 @@ function prefetchSuccessors() {
   const tracks = episode?.tracks;
   if (!tracks || trackIndex < 0) return;
   const nextTrack = tracks[trackIndex + 1];
-  if (nextTrack && nextAudioWarm?.url !== nextTrack.url) {
-    nextAudioWarm = { url: nextTrack.url, done: warmAudio(nextTrack).catch(() => {}) };
+  if (nextTrack) void warmTrack(nextTrack);
+  for (const item of inbox.slice(episodeIndex + 1, episodeIndex + 3)) {
+    if (!warmingEpisodes.has(item.id)) void warmEpisode(item);
   }
-
-  // Give the next article the available playback time of the last two chunks.
-  const nextArticle = inbox[episodeIndex + 1];
-  if (!nextArticle || trackIndex < tracks.length - 2 || nextEpisodeWarm?.id === nextArticle.id) return;
-  const done = getEpisode(nextArticle.id).then(manifest => warmAudio(manifest.tracks[0])).catch(() => {});
-  nextEpisodeWarm = { id: nextArticle.id, done };
 }
 
 function isCurrentTrack() {
@@ -259,8 +339,13 @@ audio.addEventListener('timeupdate', () => {
 });
 audio.addEventListener('seeked', savePosition);
 audio.addEventListener('playing', () => {
+  if (!isCurrentTrack()) return;
+  if (moving) {
+    audio.pause();
+    return;
+  }
   wantsPlayback = true;
-  showStatus('');
+  if (!retry) showStatus('');
   if (mediaSession) mediaSession.playbackState = 'playing';
   prefetchSuccessors();
 });
@@ -272,7 +357,7 @@ audio.addEventListener('pause', () => {
   if (mediaSession) mediaSession.playbackState = 'paused';
 });
 audio.addEventListener('error', () => {
-  if (trackIndex < 0 || !audio.error) return;
+  if (moving || trackIndex < 0 || !audio.error) return;
   const offset = currentOffset();
   showStatus('Audio could not load. Retry, or refresh to sign in again.', () => {
     wantsPlayback = true;
@@ -280,20 +365,15 @@ audio.addEventListener('error', () => {
   });
 });
 audio.addEventListener('ended', () => {
-  if (!isCurrentTrack()) return;
+  if (moving || !isCurrentTrack()) return;
   const current = episode.tracks[trackIndex];
   const next = episode.tracks[trackIndex + 1];
   wantsPlayback = true;
   if (next) {
     const start = next.part === current.part ? partStart + audio.currentTime : 0;
     void selectTrack(trackIndex + 1, start);
-  } else if (episodeIndex + 1 < inbox.length) {
-    nextEpisode();
   } else {
-    wantsPlayback = false;
-    if (mediaSession) mediaSession.playbackState = 'none';
-    clearPosition();
-    showStatus('You reached the end of the Inbox.');
+    void moveCurrent('archive', true);
   }
 });
 
@@ -301,10 +381,14 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) savePosition();
 });
 window.addEventListener('pagehide', savePosition);
-nextButton.addEventListener('click', nextEpisode);
+laterButton.addEventListener('click', () => void moveCurrent('later'));
+archiveButton.addEventListener('click', archiveCurrent);
+jumpButton.addEventListener('click', jumpToBody);
+pauseButton.addEventListener('click', pauseCurrent);
 retryButton.addEventListener('click', () => retry?.());
 setMediaAction('play', playCurrent);
 setMediaAction('pause', pauseCurrent);
+setMediaAction('stop', pauseCurrent);
 
 async function loadInbox() {
   showStatus('Loading Inbox…');

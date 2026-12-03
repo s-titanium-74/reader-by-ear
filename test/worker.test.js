@@ -59,6 +59,9 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   ]);
   const audio = Uint8Array.of(252, 11, 24, 42, 91);
   const googleInputs = [];
+  const readerUpdates = [];
+  let updateStatus = 200;
+  let applyUpdate = true;
   const older = {
     id: 'older',
     title: 'Old article',
@@ -80,10 +83,21 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
     if (url.origin === issuer) return Response.json({ keys: [key] });
     if (url.hostname === 'readwise.io') {
       assert.equal(options.headers.Authorization, 'Token test-reader-token');
+      if (options.method === 'PATCH') {
+        assert.equal(options.redirect, 'manual');
+        const document = [older, newer].find(item => url.pathname === `/api/v3/update/${item.id}/`);
+        assert.ok(document);
+        const update = JSON.parse(options.body);
+        readerUpdates.push(update);
+        if (updateStatus !== 200) return new Response(null, { status: updateStatus });
+        if (applyUpdate) document.location = update.location;
+        return Response.json({ id: document.id });
+      }
       const id = url.searchParams.get('id');
       if (id) {
-        assert.equal(url.searchParams.get('withHtmlContent'), 'true');
-        return Response.json({ results: [id === 'older' ? older : newer] });
+        const results = [older, newer].filter(item => item.id === id);
+        if (url.searchParams.get('withHtmlContent') === 'true') return Response.json({ results });
+        return Response.json({ results: results.map(({ html_content, ...metadata }) => metadata) });
       }
       assert.equal(url.searchParams.get('location'), 'new');
       assert.equal(url.searchParams.has('withHtmlContent'), false);
@@ -152,4 +166,33 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   assert.notEqual(changed.tracks.at(-1).url, url);
   assert.equal((await invoke(changed.tracks.at(-1).url)).status, 200);
   assert.equal(googleInputs.at(-1).voice.name, 'en-US-Wavenet-F');
+
+  const move = (id, location, token = ownerToken) => invoke(`/api/episodes/${id}`, token, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ location }),
+  });
+  assert.equal((await move('older', 'later', otherToken)).status, 403);
+  assert.equal((await move('older', 'feed')).status, 400);
+  assert.equal(readerUpdates.length, 0);
+
+  updateStatus = 429;
+  assert.equal((await move('older', 'later')).status, 503);
+  assert.equal(older.location, 'new');
+  updateStatus = 200;
+  applyUpdate = false;
+  assert.equal((await move('older', 'later')).status, 409);
+  assert.equal(older.location, 'new');
+  applyUpdate = true;
+  assert.deepEqual(await (await move('older', 'later')).json(), { location: 'later' });
+  assert.equal(older.location, 'later');
+  assert.equal((await move('older', 'later')).status, 200);
+  assert.equal((await move('older', 'archive')).status, 409);
+  assert.equal((await invoke('/api/episodes/older')).status, 404);
+  assert.deepEqual(await (await move('newer', 'archive')).json(), { location: 'archive' });
+  assert.equal(newer.location, 'archive');
+  assert.deepEqual(readerUpdates, [
+    { location: 'later' }, { location: 'later' }, { location: 'later' }, { location: 'archive' },
+  ]);
+  assert.deepEqual((await (await invoke('/api/inbox')).json()).articles, []);
 });

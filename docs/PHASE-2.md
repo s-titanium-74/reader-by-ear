@@ -1,4 +1,4 @@
-# Phase 2 Inbox player
+# Reader Inbox player
 
 The Worker serves the player, reads the Inbox, and streams WaveNet MP3 from private R2. The web player remembers its last position in the same browser. The existing static Phase 0 fixture is still in `dist/`.
 
@@ -24,7 +24,10 @@ The Worker serves the player, reads the Inbox, and streams WaveNet MP3 from priv
 
 - In a signed-out window, confirm that the player, `/api/inbox`, and a saved audio URL require sign-in. Confirm that an email outside the Allow policy cannot enter. With the owner's account, confirm that all three load.
 - On Android Chrome and Firefox, start with the oldest Inbox article. Lock the screen before a part ends and listen through the change to the next article. Record the browser and OS versions. Test one article with a summary and one without. If the live Inbox has no blank summaries, use a fixture for that case.
-- Pause inside the second or later chunk of a long body, note the time, and confirm it resumes within one second. Repeat after closing and reopening the tab. Compare the Inbox before and after playback to confirm article state stays the same.
+- Pause inside the second or later chunk of a long body, note the time, and confirm it resumes within one second. Repeat after stopping playback from the system media controls and after closing and reopening the tab. Confirm the article stays in the Inbox.
+- With an article that has a summary, use **Jump to full text** from the title or summary. Confirm the same article starts the body and stays in the Inbox. With a blank summary, confirm the button is disabled.
+- Use **Later** and **Skip and archive** on articles you intend to move. Confirm each appears in the corresponding Reader location and playback continues with the next article. Let an article finish with the screen locked and confirm it moves to Archive and the next article starts.
+- While playing an article, interrupt the connection and try **Later**. Confirm the player shows an error and keeps the same article and position. Reconnect, press **Retry**, and confirm it moves the article and advances.
 - Play the same article twice and confirm the audio is reused. After changing the voice, reload the player and confirm it uses a fresh URL and generates audio for the new voice.
 
 When an episode changes after an article or voice edit, its prior audio offsets may no longer match. The player resumes at the beginning of the last known part if that part still exists.
