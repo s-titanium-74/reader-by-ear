@@ -1,0 +1,18 @@
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'reader-by-ear',
+    entrypoint: './src/worker.js',
+    compatibilityDate: '2026-12-02',
+    compatibilityFlags: ['nodejs_compat'],
+    workersDev: true,
+    previewUrls: false,
+    assets: { runWorkerFirst: true },
+    env: {
+      ASSETS: bindings.assets(),
+      AUDIO: bindings.r2({ name: 'reader-by-ear-audio' }),
+    },
+    observability: { enabled: true, traces: { enabled: true } },
+  },
+});

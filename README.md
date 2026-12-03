@@ -4,7 +4,7 @@ Triage your Readwise Reader Inbox by ear.
 
 reader-by-ear is a personal web player that reads your Readwise Reader Inbox aloud. Each article is one episode: the title and a short summary, followed by the full text. While you listen, you decide what happens to each article: send it to **Later** or **Archive** it.
 
-> Status: planning. See [docs/SPEC.md](docs/SPEC.md) for the first-version spec.
+The Phase 2 player reads and plays the Inbox. See the [Phase 2 setup and verification guide](docs/PHASE-2.md) and the [first-version specification](docs/SPEC.md).
 
 The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the screen locked.
 
