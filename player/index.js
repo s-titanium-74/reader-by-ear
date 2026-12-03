@@ -23,7 +23,11 @@ let partStart = 0;
 let selection = 0;
 let retry;
 let wantsPlayback = false;
+let resumeWhenVisible = false;
 let moving = false;
+let lastSavedSecond = -1;
+let sourceUrl;
+let bufferedTrack;
 const manifests = new Map();
 const warmingEpisodes = new Set();
 const warmedTracks = new Map();
@@ -85,6 +89,7 @@ function savePosition() {
   const track = episode?.tracks[trackIndex];
   if (!track) return;
   const chunkSeconds = currentOffset();
+  lastSavedSecond = Math.floor(chunkSeconds);
   try {
     localStorage.setItem(storageKey, JSON.stringify({
       article: episode.id,
@@ -133,10 +138,16 @@ function updateActions(item = episode) {
 function playCurrent() {
   if (moving || trackIndex < 0) return;
   wantsPlayback = true;
+  resumeWhenVisible = false;
   if (!audio.hasAttribute('src')) return;
   const playingSelection = selection;
   audio.play().catch(error => {
     if (selection !== playingSelection || moving || retry || error.name === 'AbortError' || audio.error) return;
+    if (!wantsPlayback || !audio.paused) return;
+    if (document.hidden && error.name === 'NotAllowedError') {
+      resumeWhenVisible = true;
+      return;
+    }
     wantsPlayback = false;
     showStatus('Playback could not start. Press Play to continue.');
   });
@@ -144,16 +155,28 @@ function playCurrent() {
 
 function pauseCurrent() {
   wantsPlayback = false;
+  resumeWhenVisible = false;
   audio.pause();
   savePosition();
+}
+
+function setAudioSource(url) {
+  const previous = sourceUrl;
+  sourceUrl = url;
+  if (url) {
+    audio.src = url;
+  } else if (previous) {
+    audio.removeAttribute('src');
+    audio.load();
+  }
+  if (previous?.startsWith('blob:')) URL.revokeObjectURL(previous);
 }
 
 function stopTrack() {
   trackIndex = -1;
   offsetToSeek = null;
   audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
+  setAudioSource();
   audio.hidden = true;
   partLabel.hidden = true;
   position.hidden = true;
@@ -161,6 +184,7 @@ function stopTrack() {
 }
 
 function warmTrack(track) {
+  if (bufferedTrack?.url === track.url) return bufferedTrack.done;
   if (!warmedTracks.has(track.url)) {
     const done = fetch(track.url, {
       headers: { Range: 'bytes=0-0' },
@@ -179,9 +203,37 @@ function warmTrack(track) {
   return warmedTracks.get(track.url);
 }
 
+function discardBufferedTrack() {
+  bufferedTrack?.controller.abort();
+  bufferedTrack = undefined;
+}
+
+function bufferTrack(track) {
+  if (bufferedTrack?.url === track.url) return;
+  discardBufferedTrack();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]);
+  const warm = warmedTracks.get(track.url);
+  const buffer = { url: track.url, controller, blob: null };
+  buffer.done = (async () => {
+    // Reuse any synthesis already started by the next-article prefetch.
+    await warm;
+    const response = await fetch(track.url, { signal });
+    if (response.status !== 200 || response.redirected || !response.headers.get('Content-Type')?.startsWith('audio/')) {
+      await response.body?.cancel();
+      return null;
+    }
+    const blob = await response.blob();
+    if (blob.size > 0) buffer.blob = blob;
+    return buffer.blob;
+  })().catch(() => null);
+  bufferedTrack = buffer;
+}
+
 async function selectTrack(index, start = 0, offset = 0) {
   const track = episode.tracks[index];
   const selected = ++selection;
+  resumeWhenVisible = false;
   trackIndex = index;
   partStart = start;
   offsetToSeek = offset;
@@ -197,15 +249,17 @@ async function selectTrack(index, start = 0, offset = 0) {
   if (mediaSession && typeof MediaMetadata === 'function') {
     mediaSession.metadata = new MediaMetadata({ title: episode.title, artist: partNames[track.part] });
   }
-  const warm = warmedTracks.get(track.url);
-  if (warm) {
-    audio.removeAttribute('src');
-    audio.load();
-    await warm;
+  const buffered = bufferedTrack?.url === track.url ? bufferedTrack : undefined;
+  if (!buffered) discardBufferedTrack();
+  const warm = buffered?.done ?? warmedTracks.get(track.url);
+  let blob = buffered?.blob;
+  if (!blob && warm) {
+    setAudioSource();
+    blob = await warm;
   }
   if (selected !== selection) return;
-  audio.src = track.url;
-  audio.load();
+  if (buffered && bufferedTrack === buffered) bufferedTrack = undefined;
+  setAudioSource(blob ? URL.createObjectURL(blob) : new URL(track.url, document.baseURI).href);
   if (wantsPlayback) playCurrent();
 }
 
@@ -277,6 +331,7 @@ async function moveCurrent(location, play = wantsPlayback || !audio.paused) {
 
   ++selection;
   stopTrack();
+  discardBufferedTrack();
   episode = undefined;
   title.textContent = 'Reader Inbox';
   updateActions();
@@ -311,15 +366,21 @@ function prefetchSuccessors() {
   const tracks = episode?.tracks;
   if (!tracks || trackIndex < 0) return;
   const nextTrack = tracks[trackIndex + 1];
-  if (nextTrack) void warmTrack(nextTrack);
+  if (nextTrack) bufferTrack(nextTrack);
+  const nextItem = inbox[episodeIndex + 1];
+  if (!nextTrack && nextItem) {
+    const selected = selection;
+    void getEpisode(nextItem.id).then(manifest => {
+      if (selected === selection && manifest.tracks[0]) bufferTrack(manifest.tracks[0]);
+    }).catch(() => {});
+  }
   for (const item of inbox.slice(episodeIndex + 1, episodeIndex + 3)) {
     if (!warmingEpisodes.has(item.id)) void warmEpisode(item);
   }
 }
 
 function isCurrentTrack() {
-  const track = episode?.tracks[trackIndex];
-  return track && audio.currentSrc === new URL(track.url, document.baseURI).href;
+  return trackIndex >= 0 && sourceUrl && audio.currentSrc === sourceUrl;
 }
 
 audio.addEventListener('loadedmetadata', () => {
@@ -335,9 +396,11 @@ audio.addEventListener('loadedmetadata', () => {
 audio.addEventListener('timeupdate', () => {
   if (!isCurrentTrack()) return;
   showPosition();
-  savePosition();
+  if (Math.floor(currentOffset()) !== lastSavedSecond) savePosition();
 });
-audio.addEventListener('seeked', savePosition);
+audio.addEventListener('seeked', () => {
+  if (isCurrentTrack()) savePosition();
+});
 audio.addEventListener('playing', () => {
   if (!isCurrentTrack()) return;
   if (moving) {
@@ -345,12 +408,14 @@ audio.addEventListener('playing', () => {
     return;
   }
   wantsPlayback = true;
+  resumeWhenVisible = false;
   if (!retry) showStatus('');
   if (mediaSession) mediaSession.playbackState = 'playing';
   prefetchSuccessors();
 });
 audio.addEventListener('pause', () => {
-  if (isCurrentTrack() && audio.paused && !audio.ended) {
+  if (!isCurrentTrack() || !audio.paused) return;
+  if (!audio.ended && !resumeWhenVisible) {
     wantsPlayback = false;
     savePosition();
   }
@@ -359,6 +424,10 @@ audio.addEventListener('pause', () => {
 audio.addEventListener('error', () => {
   if (moving || trackIndex < 0 || !audio.error) return;
   const offset = currentOffset();
+  if (sourceUrl?.startsWith('blob:')) {
+    void selectTrack(trackIndex, partStart, offset);
+    return;
+  }
   showStatus('Audio could not load. Retry, or refresh to sign in again.', () => {
     wantsPlayback = true;
     void selectTrack(trackIndex, partStart, offset);
@@ -379,6 +448,7 @@ audio.addEventListener('ended', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) savePosition();
+  else if (resumeWhenVisible && wantsPlayback) playCurrent();
 });
 window.addEventListener('pagehide', savePosition);
 laterButton.addEventListener('click', () => void moveCurrent('later'));
