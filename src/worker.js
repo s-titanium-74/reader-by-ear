@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, jwksCache, jwtVerify } from 'jose';
 import { prepareEpisode, serveAudio } from './audio.js';
-import { getArticle, getInbox, RequestError } from './reader.js';
+import { getArticle, getInbox, moveArticle, RequestError } from './reader.js';
 
 const privateHeaders = { 'Cache-Control': 'private, no-store' };
 const accessKeys = new Map();
@@ -48,6 +48,14 @@ export default {
         const article = await getArticle(env.READWISE_TOKEN, episode[1]);
         const manifest = await prepareEpisode(article, env);
         return Response.json(manifest, { headers: privateHeaders });
+      }
+      if (episode && request.method === 'PATCH') {
+        const { location } = await request.json().catch(() => null) ?? {};
+        if (location !== 'later' && location !== 'archive') {
+          return errorResponse(400, 'Choose Later or Archive.');
+        }
+        await moveArticle(env.READWISE_TOKEN, episode[1], location);
+        return Response.json({ location }, { headers: privateHeaders });
       }
       const audio = /^\/api\/audio\/([0-9a-f]{64})\/(\d+)$/.exec(pathname);
       if (audio && ['GET', 'HEAD'].includes(request.method)) {

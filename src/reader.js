@@ -52,10 +52,44 @@ export async function getInbox(token) {
     .map(document => ({ id: document.id, title: titleFor(document) }));
 }
 
+async function getDocument(token, id, params = {}) {
+  const page = await listDocuments(token, { id, ...params });
+  return page.results.find(item => item.id === id && !item.parent_id);
+}
+
+export async function moveArticle(token, id, location) {
+  const document = await getDocument(token, id);
+  // A retry can arrive after Reader applied the previous request.
+  if (document?.location === location) return;
+  if (document?.location !== 'new') {
+    throw new RequestError(409, 'This article is no longer in the Reader Inbox. Reload the player.');
+  }
+
+  const response = await fetch(`https://readwise.io/api/v3/update/${encodeURIComponent(id)}/`, {
+    method: 'PATCH',
+    headers: { Authorization: `Token ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ location }),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(15_000),
+  });
+  await response.body?.cancel();
+  if (response.status === 429) {
+    throw new RequestError(503, 'Reader is rate limiting requests. Wait a moment and retry.');
+  }
+  if (!response.ok) throw new RequestError(502, 'Reader could not move this article. Retry.');
+
+  // Reader can fall back to the account's default location when a destination is disabled.
+  const updated = await getDocument(token, id);
+  if (updated?.location !== location) {
+    throw new RequestError(409, 'Reader did not confirm the requested location. Check your Reader settings and retry.');
+  }
+}
+
 export async function getArticle(token, id) {
-  const page = await listDocuments(token, { id, withHtmlContent: 'true' });
-  const document = page.results.find(item => item.id === id && item.location === 'new' && !item.parent_id);
-  if (!document) throw new RequestError(404, 'This article is no longer in the Reader Inbox.');
+  const document = await getDocument(token, id, { withHtmlContent: 'true' });
+  if (document?.location !== 'new') {
+    throw new RequestError(404, 'This article is no longer in the Reader Inbox.');
+  }
 
   const body = convert(document.html_content ?? '', {
     wordwrap: false,
