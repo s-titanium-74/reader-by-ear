@@ -1,7 +1,9 @@
 import './player.css';
+import { chirpVoices, playbackPreferences } from '../src/preferences.js';
 
-const partNames = { title: 'Title', summary: 'Summary', body: 'Body' };
+const partNames = { title: 'Title', summary: 'Summary' };
 const storageKey = 'reader-by-ear:position';
+const preferencesKey = 'reader-by-ear:playback-preferences';
 const audio = document.querySelector('#player');
 const title = document.querySelector('#episode');
 const partLabel = document.querySelector('#part');
@@ -9,9 +11,17 @@ const position = document.querySelector('#position');
 const status = document.querySelector('#status');
 const laterButton = document.querySelector('#later');
 const archiveButton = document.querySelector('#archive');
-const jumpButton = document.querySelector('#jump');
+const readerLink = document.querySelector('#open-reader');
+const skipped = document.querySelector('#skipped');
+const skippedArticles = document.querySelector('#skipped-articles');
+const skippedLinks = document.querySelector('#skipped-links');
 const pauseButton = document.querySelector('#pause');
 const retryButton = document.querySelector('#retry');
+const settingsForm = document.querySelector('#playback-settings');
+const summaryLanguage = document.querySelector('#summary-language');
+const voiceJa = document.querySelector('#voice-ja');
+const voiceEn = document.querySelector('#voice-en');
+const settingsStatus = document.querySelector('#settings-status');
 const mediaSession = navigator.mediaSession;
 
 let inbox = [];
@@ -25,12 +35,60 @@ let retry;
 let wantsPlayback = false;
 let resumeWhenVisible = false;
 let moving = false;
+let skippedCount = 0;
 let lastSavedSecond = -1;
 let sourceUrl;
 let bufferedTrack;
 const manifests = new Map();
 const warmingEpisodes = new Set();
 const warmedTracks = new Map();
+let preferences = readPreferences();
+
+function readPreferences() {
+  try {
+    return playbackPreferences(JSON.parse(localStorage.getItem(preferencesKey)));
+  } catch {
+    return playbackPreferences();
+  }
+}
+
+function initSettings() {
+  for (const select of [voiceJa, voiceEn]) {
+    for (const voice of chirpVoices) {
+      const option = document.createElement('option');
+      option.value = voice;
+      option.textContent = voice;
+      select.append(option);
+    }
+  }
+  summaryLanguage.value = preferences.summaryLanguage;
+  voiceJa.value = preferences.voiceJa;
+  voiceEn.value = preferences.voiceEn;
+}
+
+function saveSettings(event) {
+  event.preventDefault();
+  const updated = playbackPreferences({
+    summaryLanguage: summaryLanguage.value,
+    voiceJa: voiceJa.value,
+    voiceEn: voiceEn.value,
+  });
+  let saved = true;
+  try {
+    localStorage.setItem(preferencesKey, JSON.stringify(updated));
+  } catch {
+    saved = false;
+  }
+  if (Object.keys(updated).some(key => updated[key] !== preferences[key])) {
+    preferences = updated;
+    manifests.clear();
+    warmingEpisodes.clear();
+    discardBufferedTrack();
+    if (!audio.paused) prefetchSuccessors();
+  }
+  settingsStatus.hidden = false;
+  settingsStatus.textContent = saved ? 'Saved for the next article.' : 'Applies to the next article in this session.';
+}
 
 async function requestJson(path, options = {}) {
   const response = await fetch(path, {
@@ -51,10 +109,16 @@ async function requestJson(path, options = {}) {
 
 function getEpisode(id) {
   if (!manifests.has(id)) {
-    manifests.set(id, requestJson(`/api/episodes/${encodeURIComponent(id)}`).catch(error => {
-      manifests.delete(id);
+    const params = new URLSearchParams();
+    if (preferences.summaryLanguage !== 'auto') params.set('summaryLanguage', preferences.summaryLanguage);
+    if (preferences.voiceJa) params.set('voiceJa', preferences.voiceJa);
+    if (preferences.voiceEn) params.set('voiceEn', preferences.voiceEn);
+    const search = params.size ? `?${params}` : '';
+    const pending = requestJson(`/api/episodes/${encodeURIComponent(id)}${search}`).catch(error => {
+      if (manifests.get(id) === pending) manifests.delete(id);
       throw error;
-    }));
+    });
+    manifests.set(id, pending);
   }
   return manifests.get(id);
 }
@@ -129,8 +193,10 @@ function updateActions(item = episode) {
   laterButton.disabled = !canMove;
   archiveButton.disabled = !canMove;
   pauseButton.disabled = moving || !track;
-  jumpButton.disabled = moving || !track || track.part === 'body'
-    || !episode.tracks.some(track => track.part === 'summary');
+  const readerUrl = moving ? undefined : episode?.readerUrl;
+  readerLink.hidden = !readerUrl;
+  if (readerUrl) readerLink.href = readerUrl;
+  else readerLink.removeAttribute('href');
   audio.controls = !moving;
   setMediaAction('nexttrack', canMove ? archiveCurrent : null);
 }
@@ -158,6 +224,24 @@ function pauseCurrent() {
   resumeWhenVisible = false;
   audio.pause();
   savePosition();
+}
+
+function showSkippedArticle({ title, readerUrl }) {
+  skippedCount += 1;
+  skipped.hidden = false;
+  skipped.textContent = skippedCount === 1
+    ? 'One article without a summary left in Inbox.'
+    : `${skippedCount} articles without summaries left in Inbox.`;
+  const item = document.createElement('li');
+  const link = document.createElement('a');
+  link.href = readerUrl;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.textContent = title;
+  link.addEventListener('click', pauseCurrent);
+  item.append(link);
+  skippedLinks.append(item);
+  skippedArticles.hidden = false;
 }
 
 function setAudioSource(url) {
@@ -265,26 +349,43 @@ async function selectTrack(index, start = 0, offset = 0) {
 
 async function selectEpisode(index, play = false, saved) {
   const selected = ++selection;
-  const item = inbox[index];
   stopTrack();
   wantsPlayback = play;
   episode = undefined;
   episodeIndex = index;
-  title.textContent = item.title;
-  updateActions();
-  showStatus('Loading article…');
 
   let manifest;
-  try {
-    manifest = await getEpisode(item.id);
-  } catch (error) {
-    if (selected === selection) {
-      updateActions(item);
-      showStatus(error.message, () => selectEpisode(index, play, saved));
+  while (index < inbox.length) {
+    const item = inbox[index];
+    title.textContent = item.title;
+    updateActions();
+    showStatus('Preparing summary…');
+    try {
+      manifest = await getEpisode(item.id);
+    } catch (error) {
+      if (selected === selection) {
+        updateActions(item);
+        showStatus(error.message, () => selectEpisode(index, play, saved));
+      }
+      return;
     }
+    if (selected !== selection) return;
+    if (manifest.summarySource !== 'none' && manifest.tracks.length) break;
+
+    manifests.delete(item.id);
+    inbox.splice(index, 1);
+    clearPosition();
+    saved = undefined;
+    showSkippedArticle(manifest);
+  }
+
+  if (index === inbox.length) {
+    discardBufferedTrack();
+    title.textContent = 'Reader Inbox';
+    updateActions();
+    showStatus('You reached the end of this playback queue.');
     return;
   }
-  if (selected !== selection) return;
 
   episode = manifest;
   title.textContent = manifest.title;
@@ -324,41 +425,26 @@ async function moveCurrent(location, play = wantsPlayback || !audio.paused) {
   for (const track of episode?.tracks ?? []) warmedTracks.delete(track.url);
   inbox.splice(episodeIndex, 1);
   clearPosition();
-  if (episodeIndex < inbox.length) {
-    await selectEpisode(episodeIndex, play);
-    return;
-  }
-
-  ++selection;
-  stopTrack();
-  discardBufferedTrack();
-  episode = undefined;
-  title.textContent = 'Reader Inbox';
-  updateActions();
-  showStatus('You reached the end of the Inbox.');
+  await selectEpisode(episodeIndex, play);
 }
 
 function archiveCurrent() {
   void moveCurrent('archive');
 }
 
-function jumpToBody() {
-  if (jumpButton.disabled) return;
-  void selectTrack(episode.tracks.findIndex(track => track.part === 'body'));
-}
-
 async function warmEpisode(item) {
+  const selectedPreferences = preferences;
   warmingEpisodes.add(item.id);
   try {
     const manifest = await getEpisode(item.id);
     for (const track of manifest.tracks) {
-      if (inbox.indexOf(item) <= episodeIndex) break;
+      if (preferences !== selectedPreferences || inbox.indexOf(item) <= episodeIndex) break;
       await warmTrack(track);
     }
   } catch {
     // Playback can retry a manifest that failed to prefetch.
   } finally {
-    warmingEpisodes.delete(item.id);
+    if (preferences === selectedPreferences) warmingEpisodes.delete(item.id);
   }
 }
 
@@ -370,13 +456,14 @@ function prefetchSuccessors() {
   const nextItem = inbox[episodeIndex + 1];
   if (!nextTrack && nextItem) {
     const selected = selection;
+    const selectedPreferences = preferences;
     void getEpisode(nextItem.id).then(manifest => {
-      if (selected === selection && manifest.tracks[0]) bufferTrack(manifest.tracks[0]);
+      if (selected === selection && preferences === selectedPreferences && manifest.tracks[0]) {
+        bufferTrack(manifest.tracks[0]);
+      }
     }).catch(() => {});
   }
-  for (const item of inbox.slice(episodeIndex + 1, episodeIndex + 3)) {
-    if (!warmingEpisodes.has(item.id)) void warmEpisode(item);
-  }
+  if (nextItem && !warmingEpisodes.has(nextItem.id)) void warmEpisode(nextItem);
 }
 
 function isCurrentTrack() {
@@ -402,7 +489,7 @@ audio.addEventListener('seeked', () => {
   if (isCurrentTrack()) savePosition();
 });
 audio.addEventListener('playing', () => {
-  if (!isCurrentTrack()) return;
+  if (!isCurrentTrack() || audio.paused) return;
   if (moving) {
     audio.pause();
     return;
@@ -434,14 +521,14 @@ audio.addEventListener('error', () => {
   });
 });
 audio.addEventListener('ended', () => {
-  if (moving || !isCurrentTrack()) return;
+  if (moving || !wantsPlayback || !isCurrentTrack()) return;
   const current = episode.tracks[trackIndex];
   const next = episode.tracks[trackIndex + 1];
   wantsPlayback = true;
   if (next) {
     const start = next.part === current.part ? partStart + audio.currentTime : 0;
     void selectTrack(trackIndex + 1, start);
-  } else {
+  } else if (current.part === 'summary') {
     void moveCurrent('archive', true);
   }
 });
@@ -453,9 +540,11 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', savePosition);
 laterButton.addEventListener('click', () => void moveCurrent('later'));
 archiveButton.addEventListener('click', archiveCurrent);
-jumpButton.addEventListener('click', jumpToBody);
+readerLink.addEventListener('click', pauseCurrent);
 pauseButton.addEventListener('click', pauseCurrent);
 retryButton.addEventListener('click', () => retry?.());
+settingsForm.addEventListener('submit', saveSettings);
+initSettings();
 setMediaAction('play', playCurrent);
 setMediaAction('pause', pauseCurrent);
 setMediaAction('stop', pauseCurrent);
@@ -475,7 +564,11 @@ async function loadInbox() {
   }
   const saved = readPosition();
   const index = inbox.findIndex(item => item.id === saved?.article);
-  await selectEpisode(Math.max(0, index), false, index >= 0 ? saved : undefined);
+  if (index > 0) {
+    // Resume the saved article first, then give older articles left in Inbox another turn.
+    inbox = [...inbox.slice(index), ...inbox.slice(0, index)];
+  }
+  await selectEpisode(0, false, index >= 0 ? saved : undefined);
 }
 
 void loadInbox();

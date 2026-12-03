@@ -4,22 +4,28 @@ import { RequestError } from './reader.js';
 const tokenUrl = 'https://oauth2.googleapis.com/token';
 const synthesizeUrl = 'https://texttospeech.googleapis.com/v1/text:synthesize';
 const encoder = new TextEncoder();
-export const wavenetByteLimit = 5_000;
+const googleTtsByteLimit = 5_000;
+const chirpRetrySentenceBytes = 180;
 let cachedToken;
 
-export function voiceSettings(body, env) {
-  const japanese = (body.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
-  const latin = (body.match(/\p{Script=Latin}/gu) ?? []).length;
-  const language = japanese > 0 && japanese * 2 >= latin ? 'ja-JP' : 'en-US';
+export function detectLanguage(text) {
+  const japanese = (text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length;
+  const latin = (text.match(/\p{Script=Latin}/gu) ?? []).length;
+  return japanese > 0 && japanese * 2 >= latin ? 'ja-JP' : 'en-US';
+}
+
+export function voiceSettings(language, env, speaker) {
+  const override = language === 'ja-JP' ? env.TTS_VOICE_JA : env.TTS_VOICE_EN;
+  const defaultVoice = override || `${language}-Chirp3-HD-Charon`;
+  const voice = speaker ? `${language}-Chirp3-HD-${speaker}` : defaultVoice;
+  const chirp = voice.includes('-Chirp3-HD-');
   return {
     provider: 'google',
-    model: 'wavenet',
+    model: chirp ? 'chirp3-hd' : 'wavenet',
     language,
-    voice: language === 'ja-JP'
-      ? env.TTS_VOICE_JA || 'ja-JP-Wavenet-C'
-      : env.TTS_VOICE_EN || 'en-US-Wavenet-D',
+    voice,
     encoding: 'MP3',
-    speakingRate: 1,
+    ...(!chirp && { speakingRate: 1 }),
   };
 }
 
@@ -47,13 +53,13 @@ export function splitText(text, language) {
   let chunkBytes = 0;
   for (const { segment } of sentences.segment(text)) {
     const size = encoder.encode(segment).length;
-    if (chunkBytes + size > wavenetByteLimit && chunk) {
+    if (chunkBytes + size > googleTtsByteLimit && chunk) {
       chunks.push(chunk.trim());
       chunk = '';
       chunkBytes = 0;
     }
-    if (size > wavenetByteLimit) {
-      for (const piece of splitLongSentence(segment, wavenetByteLimit)) {
+    if (size > googleTtsByteLimit) {
+      for (const piece of splitLongSentence(segment, googleTtsByteLimit)) {
         chunks.push(piece.trim());
       }
     } else {
@@ -65,9 +71,42 @@ export function splitText(text, language) {
   return chunks.filter(Boolean);
 }
 
+function shortenChirpSentences(text, language) {
+  const sentences = new Intl.Segmenter(language, { granularity: 'sentence' });
+  const words = new Intl.Segmenter(language, { granularity: 'word' });
+  const stop = language === 'ja-JP' ? '。' : '.';
+  const size = value => encoder.encode(value).length;
+
+  return Array.from(sentences.segment(text), ({ segment }) => {
+    const sentence = segment.trimEnd();
+    if (size(sentence) <= chirpRetrySentenceBytes) return segment;
+    const pieces = [];
+    let line = '';
+    for (const clause of sentence.split(/(?<=[、，,;；:：])/u)) {
+      const tokens = size(clause) <= chirpRetrySentenceBytes
+        ? [clause]
+        : Array.from(words.segment(clause), ({ segment: word }) => word);
+      for (const token of tokens) {
+        for (const piece of splitLongSentence(token, chirpRetrySentenceBytes - size(stop))) {
+          if (line && size(line + piece) + size(stop) > chirpRetrySentenceBytes) {
+            pieces.push(line.trim());
+            line = '';
+          }
+          line += piece;
+        }
+      }
+    }
+    pieces.push(line.trim());
+    return pieces.filter(Boolean).map((piece, index, all) => {
+      if (index === all.length - 1 || /[.!?。！？]$/u.test(piece)) return piece;
+      return piece.replace(/[、，,;；:：]+$/u, '') + stop;
+    }).join(' ') + segment.slice(sentence.length);
+  }).join('');
+}
+
 async function googleToken(env) {
   const credentials = env.GOOGLE_SERVICE_ACCOUNT;
-  if (!credentials) throw new RequestError(503, 'WaveNet is not configured.');
+  if (!credentials) throw new RequestError(503, 'Google Text-to-Speech is not configured.');
   if (cachedToken?.credentials === credentials && cachedToken.expires > Date.now()) {
     return cachedToken.value;
   }
@@ -90,17 +129,17 @@ async function googleToken(env) {
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw new RequestError(502, 'WaveNet authentication failed. Retry.');
+  if (!response.ok) throw new RequestError(502, 'Google Text-to-Speech authentication failed. Retry.');
   const { access_token: value, expires_in: seconds } = await response.json();
-  if (!value) throw new RequestError(502, 'WaveNet authentication failed. Retry.');
+  if (!value) throw new RequestError(502, 'Google Text-to-Speech authentication failed. Retry.');
   cachedToken = { credentials, value, expires: Date.now() + (seconds - 60) * 1_000 };
   return value;
 }
 
-export function createSynthesizer(env) {
+export function createSynthesizer(env, getToken = googleToken) {
   return async function synthesize(text, language, settings) {
-    const token = await googleToken(env);
-    const response = await fetch(synthesizeUrl, {
+    const token = await getToken(env);
+    const requestAudio = input => fetch(synthesizeUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -108,16 +147,29 @@ export function createSynthesizer(env) {
         ...(env.GOOGLE_CLOUD_PROJECT && { 'x-goog-user-project': env.GOOGLE_CLOUD_PROJECT }),
       },
       body: JSON.stringify({
-        input: { text },
+        input: { text: input },
         voice: { languageCode: language, name: settings.voice },
         audioConfig: { audioEncoding: settings.encoding, speakingRate: settings.speakingRate },
       }),
       signal: AbortSignal.timeout(25_000),
     });
+    let response = await requestAudio(text);
+    let data = await response.json().catch(() => null);
+    if (settings.model === 'chirp3-hd' && response.status === 400
+      && /sentences that are too long/i.test(data?.error?.message ?? '')) {
+      const adjusted = shortenChirpSentences(text, language);
+      if (adjusted !== text && encoder.encode(adjusted).length <= googleTtsByteLimit) {
+        response = await requestAudio(adjusted);
+        data = await response.json().catch(() => null);
+      }
+    }
     if (response.status === 401 && cachedToken?.value === token) cachedToken = undefined;
-    if (!response.ok) throw new RequestError(502, 'WaveNet could not generate audio. Retry.');
-    const { audioContent } = await response.json();
-    if (!audioContent) throw new RequestError(502, 'WaveNet returned no audio. Retry.');
+    if (!response.ok) {
+      console.warn('Google Text-to-Speech rejected audio request', { status: response.status, voice: settings.voice });
+      throw new RequestError(502, 'Google Text-to-Speech could not generate audio. Retry.');
+    }
+    const audioContent = data?.audioContent;
+    if (!audioContent) throw new RequestError(502, 'Google Text-to-Speech returned no audio. Retry.');
     const bytes = Uint8Array.from(atob(audioContent), character => character.charCodeAt(0));
     return { bytes, mediaType: 'audio/mpeg' };
   };

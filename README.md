@@ -2,9 +2,9 @@
 
 Triage your Readwise Reader Inbox by ear.
 
-reader-by-ear is a personal web player that reads your Readwise Reader Inbox aloud. Each article is one episode: the title and a short summary, followed by the full text. While you listen, you decide what happens to each article: send it to **Later** or **Archive** it.
+reader-by-ear is a personal web player that reads an article's title and spoken summary from your Readwise Reader Inbox. It archives the article when the summary finishes. While you listen, you can send the article to **Later**, archive it manually, or pause and **Open in Reader**.
 
-The player can move articles to Later or Archive while you listen. See the [setup and verification guide](docs/PHASE-2.md) and the [first-version specification](docs/SPEC.md).
+See the [summary benchmark and playback checks](docs/SUMMARIES.md) and the [setup guide](docs/PHASE-2.md).
 
 The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the screen locked.
 
@@ -16,8 +16,8 @@ The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the sc
 
 ## Scope of the first version
 
-- Readwise Reader only. Anything in the Inbox is playable, including RSS and newsletters. No tagging or queueing is needed.
-- Text-to-speech starts with Google Cloud WaveNet and a configurable voice for each language.
+- Readwise Reader only. The player reads RSS articles and newsletters with a generated or Reader summary. Articles without a summary stay in the Inbox.
+- Text-to-speech defaults to Google Cloud Chirp 3: HD. Playback settings offer separate Japanese and English voices and let you choose the summary language.
 - Audio is stored in private object storage and played in a mobile web player.
 
 Support for other sources is intentionally out of scope. If you want that, reuse the code in a separate project.

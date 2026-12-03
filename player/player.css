@@ -1,3 +1,22 @@
 [hidden] {
   display: none !important;
 }
+
+.playback-settings {
+  margin-block-start: 0.75rem;
+}
+
+#playback-settings {
+  display: grid;
+  gap: 0.5rem;
+  margin-block-start: 0.75rem;
+}
+
+#playback-settings select {
+  font: inherit;
+  padding: 0.5rem;
+}
+
+#playback-settings button {
+  justify-self: start;
+}

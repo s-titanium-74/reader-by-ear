@@ -85,13 +85,8 @@ export async function moveArticle(token, id, location) {
   }
 }
 
-export async function getArticle(token, id) {
-  const document = await getDocument(token, id, { withHtmlContent: 'true' });
-  if (document?.location !== 'new') {
-    throw new RequestError(404, 'This article is no longer in the Reader Inbox.');
-  }
-
-  const body = convert(document.html_content ?? '', {
+export function readerBody(html) {
+  return convert(html ?? '', {
     wordwrap: false,
     limits: { maxInputLength: Infinity },
     selectors: [
@@ -100,7 +95,17 @@ export async function getArticle(token, id) {
       { selector: 'table', format: 'block' },
     ],
   }).trim();
-  if (!body) throw new RequestError(422, 'Reader has no readable body for this article.');
+}
 
-  return { id, title: titleFor(document), summary: document.summary?.trim() || '', body };
+export async function getArticle(token, id) {
+  const document = await getDocument(token, id, { withHtmlContent: 'true' });
+  if (document?.location !== 'new') {
+    throw new RequestError(404, 'This article is no longer in the Reader Inbox.');
+  }
+  const body = readerBody(document.html_content);
+  const url = URL.parse(document.url ?? '');
+  const readerUrl = url?.origin === 'https://read.readwise.io' && !url.username && !url.password
+    ? url.href
+    : `https://read.readwise.io/new/read/${encodeURIComponent(id)}`;
+  return { id, title: titleFor(document), summary: document.summary?.trim() || '', body, readerUrl };
 }
