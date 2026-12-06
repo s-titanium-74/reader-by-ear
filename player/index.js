@@ -1,7 +1,7 @@
 import './player.css';
 import { chirpVoices, playbackPreferences } from '../src/preferences.js';
 
-const partNames = { title: 'Title', summary: 'Summary' };
+const partNames = { title: 'Title', summary: 'Summary', body: 'Body' };
 const storageKey = 'reader-by-ear:position';
 const preferencesKey = 'reader-by-ear:playback-preferences';
 const speedKey = 'reader-by-ear:playback-speed';
@@ -11,7 +11,13 @@ const speedControl = document.querySelector('#speed-control');
 const speedSelect = document.querySelector('#playback-speed');
 const title = document.querySelector('#episode');
 const partLabel = document.querySelector('#part');
-const position = document.querySelector('#position');
+const transport = document.querySelector('#episode-transport');
+const timeline = document.querySelector('#episode-timeline');
+const elapsedLabel = document.querySelector('#episode-elapsed');
+const durationLabel = document.querySelector('#episode-duration');
+const timelineRetry = document.querySelector('#retry-timeline');
+const backButton = document.querySelector('#back-15');
+const forwardButton = document.querySelector('#forward-15');
 const status = document.querySelector('#status');
 const laterButton = document.querySelector('#later');
 const archiveButton = document.querySelector('#archive');
@@ -19,7 +25,7 @@ const readerLink = document.querySelector('#open-reader');
 const skipped = document.querySelector('#skipped');
 const skippedArticles = document.querySelector('#skipped-articles');
 const skippedLinks = document.querySelector('#skipped-links');
-const pauseButton = document.querySelector('#pause');
+const playbackButton = document.querySelector('#toggle-playback');
 const retryButton = document.querySelector('#retry');
 const markAudioCut = document.querySelector('#mark-audio-cut');
 const diagnosePlayback = new URL(document.baseURI).searchParams.get('playback-diagnostics') === '1';
@@ -44,9 +50,14 @@ let moving = false;
 let skippedCount = 0;
 let lastSavedSecond = -1;
 let sourceUrl;
+let sourceSelection;
 let bufferedTrack;
 let playingSource;
 let waitingSince = null;
+let durations = [];
+let durationLoad;
+let scrubbing = false;
+let parkedAtEnd = false;
 const manifests = new Map();
 const warmingEpisodes = new Set();
 const warmedTracks = new Map();
@@ -200,9 +211,61 @@ function savePosition() {
   }
 }
 
+function formatTime(time) {
+  if (!Number.isFinite(time)) return '—';
+  const seconds = Math.floor(time);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function timeBefore(index) {
+  return durations.slice(0, index).reduce((total, duration) => total + duration, 0);
+}
+
 function showPosition() {
-  const seconds = Math.floor(partStart + currentOffset());
-  position.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  const total = timeBefore(durations.length);
+  const elapsed = timeBefore(trackIndex) + currentOffset();
+  const canSeek = trackIndex >= 0 && !moving && total > 0;
+  timeline.disabled = backButton.disabled = forwardButton.disabled = !canSeek;
+  timeline.max = canSeek ? total : 0;
+  if (!scrubbing || !canSeek) timeline.value = canSeek ? Math.min(elapsed, total) : 0;
+  elapsedLabel.textContent = formatTime(scrubbing && canSeek ? Number(timeline.value) : elapsed);
+  durationLabel.textContent = total > 0 ? formatTime(total) : '—';
+  timeline.setAttribute('aria-valuetext', `${elapsedLabel.textContent} of ${durationLabel.textContent}`);
+}
+
+function seekEpisode(time) {
+  const total = timeBefore(durations.length);
+  if (moving || trackIndex < 0 || !(total > 0) || !Number.isFinite(time)) return;
+  const target = Math.max(0, Math.min(time, total));
+  let index = 0;
+  let start = 0;
+  while (index < durations.length - 1 && target >= start + durations[index]) {
+    start += durations[index];
+    index += 1;
+  }
+
+  parkedAtEnd = target === total;
+  if (parkedAtEnd) pauseCurrent();
+  const offset = parkedAtEnd ? durations[index] : target - start;
+  if (index !== trackIndex) {
+    const part = episode.tracks[index].part;
+    let first = index;
+    while (first > 0 && episode.tracks[first - 1].part === part) first -= 1;
+    void selectTrack(index, start - timeBefore(first), offset, { waitForBuffer: false });
+    return;
+  }
+  if (offsetToSeek !== null) offsetToSeek = offset;
+  else audio.currentTime = offset;
+  showPosition();
+  savePosition();
+}
+
+function skipBy(seconds) {
+  seekEpisode(timeBefore(trackIndex) + currentOffset() + seconds);
+}
+
+function updatePlaybackButton() {
+  playbackButton.textContent = wantsPlayback ? 'Pause' : 'Play';
 }
 
 function showStatus(message, action) {
@@ -224,19 +287,25 @@ function updateActions(item = episode) {
   const canMove = Boolean(item) && !moving;
   laterButton.disabled = !canMove;
   archiveButton.disabled = !canMove;
-  pauseButton.disabled = moving || !track;
+  playbackButton.disabled = moving || !track;
   markAudioCut.disabled = moving || !track;
   const readerUrl = moving ? undefined : episode?.readerUrl;
   readerLink.hidden = !readerUrl;
   if (readerUrl) readerLink.href = readerUrl;
   else readerLink.removeAttribute('href');
-  audio.controls = !moving;
+  showPosition();
   setMediaAction('nexttrack', canMove ? archiveCurrent : null);
 }
 
 function playCurrent() {
   if (moving || trackIndex < 0) return;
   wantsPlayback = true;
+  updatePlaybackButton();
+  if (parkedAtEnd) {
+    parkedAtEnd = false;
+    void selectTrack(0);
+    return;
+  }
   resumeWhenVisible = false;
   if (!audio.hasAttribute('src')) return;
   const playingSelection = selection;
@@ -255,6 +324,7 @@ function playCurrent() {
       }
     }
     wantsPlayback = false;
+    updatePlaybackButton();
     showStatus('Playback could not start. Press Play to continue.');
   });
 }
@@ -264,6 +334,7 @@ function pauseCurrent() {
   resumeWhenVisible = false;
   audio.pause();
   savePosition();
+  updatePlaybackButton();
 }
 
 function showSkippedArticle({ title, readerUrl }) {
@@ -287,6 +358,7 @@ function showSkippedArticle({ title, readerUrl }) {
 function setAudioSource(url) {
   const previous = sourceUrl;
   sourceUrl = url;
+  sourceSelection = selection;
   playingSource = undefined;
   waitingSince = null;
   if (url) {
@@ -303,12 +375,17 @@ function setAudioSource(url) {
 function stopTrack() {
   trackIndex = -1;
   offsetToSeek = null;
+  durations = [];
+  durationLoad?.abort();
+  durationLoad = undefined;
+  scrubbing = false;
+  parkedAtEnd = false;
   audio.pause();
   setAudioSource();
-  audio.hidden = true;
+  transport.hidden = true;
+  timelineRetry.hidden = true;
   speedControl.hidden = true;
   partLabel.hidden = true;
-  position.hidden = true;
   if (mediaSession) mediaSession.playbackState = 'none';
 }
 
@@ -324,12 +401,64 @@ function warmTrack(track) {
         throw new Error('Audio is unavailable.');
       }
       await response.arrayBuffer();
+      return true;
     }).catch(() => {
       warmedTracks.delete(track.url);
     });
     warmedTracks.set(track.url, done);
   }
   return warmedTracks.get(track.url);
+}
+
+function readDuration(track, warmed, signal) {
+  const probe = document.createElement('audio');
+  probe.preload = 'metadata';
+  const blobUrl = warmed instanceof Blob ? URL.createObjectURL(warmed) : undefined;
+  return new Promise(resolve => {
+    function finish(duration) {
+      probe.removeEventListener('loadedmetadata', onMetadata);
+      probe.removeEventListener('error', onError);
+      signal.removeEventListener('abort', onError);
+      probe.removeAttribute('src');
+      probe.load();
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+      resolve(duration);
+    }
+    const onMetadata = () => finish(probe.duration);
+    const onError = () => finish(NaN);
+    probe.addEventListener('loadedmetadata', onMetadata);
+    probe.addEventListener('error', onError);
+    signal.addEventListener('abort', onError);
+    probe.src = blobUrl ?? new URL(track.url, document.baseURI).href;
+    probe.load();
+  });
+}
+
+async function loadTimeline() {
+  if (durationLoad || document.hidden || !episode || !durations.some(Number.isNaN)) return;
+  const controller = new AbortController();
+  durationLoad = controller;
+  timelineRetry.hidden = true;
+  const tracks = episode.tracks;
+  let failed = false;
+  for (const [index, track] of tracks.entries()) {
+    if (index === trackIndex || Number.isFinite(durations[index])) continue;
+    const warmed = await warmTrack(track);
+    if (controller.signal.aborted) return;
+    if (index === trackIndex || Number.isFinite(durations[index])) continue;
+    const duration = warmed ? await readDuration(track, warmed, AbortSignal.any([
+      controller.signal, AbortSignal.timeout(15_000),
+    ])) : NaN;
+    if (controller.signal.aborted) return;
+    if (Number.isFinite(duration) && duration > 0) {
+      if (!Number.isFinite(durations[index])) durations[index] = duration;
+      showPosition();
+    } else if (!Number.isFinite(durations[index])) {
+      failed = true;
+    }
+  }
+  durationLoad = undefined;
+  timelineRetry.hidden = !failed || !durations.some(Number.isNaN);
 }
 
 function discardBufferedTrack() {
@@ -359,22 +488,21 @@ function bufferTrack(track) {
   bufferedTrack = buffer;
 }
 
-async function selectTrack(index, start = 0, offset = 0) {
+async function selectTrack(index, start = 0, offset = 0, { waitForBuffer = true } = {}) {
   const track = episode.tracks[index];
   const selected = ++selection;
   resumeWhenVisible = false;
   trackIndex = index;
   partStart = start;
   offsetToSeek = offset;
-  audio.hidden = false;
+  transport.hidden = false;
   speedControl.hidden = false;
   partLabel.hidden = false;
-  position.hidden = false;
   partLabel.textContent = partNames[track.part];
   showStatus('Preparing audio…');
-  showPosition();
   savePosition();
   updateActions();
+  updatePlaybackButton();
 
   if (mediaSession && typeof MediaMetadata === 'function') {
     mediaSession.metadata = new MediaMetadata({ title: episode.title, artist: partNames[track.part] });
@@ -383,10 +511,11 @@ async function selectTrack(index, start = 0, offset = 0) {
   if (!buffered) discardBufferedTrack();
   const warm = buffered?.done ?? warmedTracks.get(track.url);
   let blob = buffered?.blob;
-  // A hidden page can suspend fetch callbacks. Let the audio element load the track directly.
-  if (!blob && warm && !document.hidden) {
+  // Manual seeks should start streaming promptly. A hidden page can also suspend fetch callbacks.
+  if (!blob && warm && waitForBuffer && !document.hidden) {
     setAudioSource();
-    blob = await warm;
+    await warm;
+    blob = buffered?.blob;
   }
   if (selected !== selection) return;
   if (buffered && bufferedTrack === buffered) {
@@ -394,6 +523,7 @@ async function selectTrack(index, start = 0, offset = 0) {
     bufferedTrack = undefined;
   }
   setAudioSource(blob ? URL.createObjectURL(blob) : new URL(track.url, document.baseURI).href);
+  void loadTimeline();
   if (wantsPlayback) playCurrent();
 }
 
@@ -438,6 +568,7 @@ async function selectEpisode(index, play = false, saved) {
   }
 
   episode = manifest;
+  durations = manifest.tracks.map(() => NaN);
   title.textContent = manifest.title;
   const sameVersion = saved?.version === manifest.version;
   const restoredTrack = manifest.tracks.findIndex(track =>
@@ -517,7 +648,7 @@ function prefetchSuccessors() {
 }
 
 function isCurrentTrack() {
-  return trackIndex >= 0 && sourceUrl && audio.currentSrc === sourceUrl;
+  return trackIndex >= 0 && sourceSelection === selection && sourceUrl && audio.currentSrc === sourceUrl;
 }
 
 function reportPlayback(event, waitMs = 0) {
@@ -538,14 +669,29 @@ function reportPlayback(event, waitMs = 0) {
   }).catch(() => {});
 }
 
-audio.addEventListener('loadedmetadata', () => {
-  if (offsetToSeek === null || !isCurrentTrack()) return;
-  if (offsetToSeek > 0) {
-    audio.currentTime = Math.min(offsetToSeek, Math.max(0, audio.duration - 0.05));
-  }
-  offsetToSeek = null;
+function recordCurrentDuration() {
+  if (Number.isFinite(audio.duration) && audio.duration > 0) durations[trackIndex] = audio.duration;
   showPosition();
-  if (!retry) showStatus('');
+  if (!durations.some(Number.isNaN)) timelineRetry.hidden = true;
+}
+
+audio.addEventListener('durationchange', () => {
+  if (isCurrentTrack()) recordCurrentDuration();
+});
+audio.addEventListener('loadedmetadata', () => {
+  if (!isCurrentTrack()) return;
+  if (offsetToSeek !== null) {
+    if (offsetToSeek > 0 && Number.isFinite(audio.duration)) {
+      const finalTrack = trackIndex === durations.length - 1;
+      parkedAtEnd = finalTrack && (parkedAtEnd || (!wantsPlayback && offsetToSeek >= audio.duration));
+      const offset = parkedAtEnd ? audio.duration : Math.min(offsetToSeek, Math.max(0, audio.duration - 0.001));
+      audio.currentTime = offset;
+    }
+    offsetToSeek = null;
+    savePosition();
+  }
+  recordCurrentDuration();
+  if (!moving && !retry) showStatus('');
 });
 
 audio.addEventListener('timeupdate', () => {
@@ -563,6 +709,7 @@ audio.addEventListener('playing', () => {
     return;
   }
   wantsPlayback = true;
+  updatePlaybackButton();
   if (diagnosePlayback) {
     if (playingSource === sourceUrl && waitingSince !== null) {
       reportPlayback('resumed', Math.min(300_000, Math.round(performance.now() - waitingSince)));
@@ -587,10 +734,11 @@ audio.addEventListener('seeking', () => {
 audio.addEventListener('pause', () => {
   if (!isCurrentTrack() || !audio.paused) return;
   waitingSince = null;
-  if (!audio.ended && !resumeWhenVisible) {
+  if (!audio.ended && offsetToSeek === null && !resumeWhenVisible) {
     wantsPlayback = false;
     savePosition();
   }
+  updatePlaybackButton();
   if (mediaSession) mediaSession.playbackState = 'paused';
 });
 audio.addEventListener('error', () => {
@@ -601,12 +749,11 @@ audio.addEventListener('error', () => {
     return;
   }
   showStatus('Audio could not load. Retry, or refresh to sign in again.', () => {
-    wantsPlayback = true;
     void selectTrack(trackIndex, partStart, offset);
   });
 });
 audio.addEventListener('ended', () => {
-  if (moving || !wantsPlayback || !isCurrentTrack()) return;
+  if (moving || parkedAtEnd || !wantsPlayback || !isCurrentTrack() || !audio.ended) return;
   const current = episode.tracks[trackIndex];
   const next = episode.tracks[trackIndex + 1];
   wantsPlayback = true;
@@ -620,13 +767,31 @@ audio.addEventListener('ended', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) savePosition();
-  else if (resumeWhenVisible && wantsPlayback) playCurrent();
+  else {
+    if (resumeWhenVisible && wantsPlayback) playCurrent();
+    void loadTimeline();
+  }
 });
 window.addEventListener('pagehide', savePosition);
 laterButton.addEventListener('click', () => void moveCurrent('later'));
 archiveButton.addEventListener('click', archiveCurrent);
 readerLink.addEventListener('click', pauseCurrent);
-pauseButton.addEventListener('click', pauseCurrent);
+playbackButton.addEventListener('click', () => wantsPlayback ? pauseCurrent() : playCurrent());
+backButton.addEventListener('click', () => skipBy(-15));
+forwardButton.addEventListener('click', () => skipBy(15));
+timeline.addEventListener('input', () => {
+  scrubbing = true;
+  showPosition();
+});
+timeline.addEventListener('change', () => {
+  scrubbing = false;
+  seekEpisode(Number(timeline.value));
+});
+timeline.addEventListener('blur', () => {
+  scrubbing = false;
+  showPosition();
+});
+timelineRetry.addEventListener('click', () => void loadTimeline());
 retryButton.addEventListener('click', () => retry?.());
 markAudioCut.hidden = !diagnosePlayback;
 markAudioCut.addEventListener('click', () => reportPlayback('heard-cut'));

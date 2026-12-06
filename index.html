@@ -13,7 +13,21 @@
     <section aria-labelledby="episode">
       <h2 id="episode">Reader Inbox</h2>
       <p id="part" hidden></p>
-      <audio id="player" controls preload="auto" aria-label="Article audio" hidden></audio>
+      <audio id="player" preload="auto" hidden></audio>
+      <div id="episode-transport" hidden>
+        <input id="episode-timeline" type="range" min="0" max="0" step="any" value="0"
+          aria-label="Episode position" disabled>
+        <div class="episode-times">
+          <span id="episode-elapsed">0:00</span>
+          <span id="episode-duration">—</span>
+        </div>
+        <button id="retry-timeline" type="button" hidden>Retry loading timeline</button>
+        <div class="episode-buttons">
+          <button id="back-15" type="button" disabled>Back 15 seconds</button>
+          <button id="toggle-playback" type="button" disabled>Play</button>
+          <button id="forward-15" type="button" disabled>Forward 15 seconds</button>
+        </div>
+      </div>
       <div id="speed-control" hidden>
         <label for="playback-speed">Playback speed</label>
         <select id="playback-speed">
@@ -24,13 +38,11 @@
           <option value="2">2×</option>
         </select>
       </div>
-      <p id="position" hidden></p>
       <button id="mark-audio-cut" type="button" hidden disabled>Mark audio cut</button>
       <div class="actions">
         <button id="later" type="button" disabled>Later</button>
         <button id="archive" type="button" disabled>Skip and archive</button>
         <a id="open-reader" target="_blank" rel="noopener noreferrer" hidden>Open in Reader</a>
-        <button id="pause" type="button" disabled>Pause</button>
         <button id="retry" type="button" hidden>Retry</button>
       </div>
       <p id="status" role="status">Loading Inbox…</p>
