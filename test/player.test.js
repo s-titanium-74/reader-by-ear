@@ -23,6 +23,7 @@ class AudioElement extends Element {
     this.source = value;
     this.currentTime = 0;
     this.ended = false;
+    this.playbackRate = this.defaultPlaybackRate ?? 1;
   }
   get src() { return this.source; }
   hasAttribute(name) { return name === 'src' ? Boolean(this.source) : super.hasAttribute(name); }
@@ -64,7 +65,8 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   const audio = new AudioElement();
   const elements = new Map([['#player', audio]]);
   const document = new EventTarget();
-  document.baseURI = 'https://player.example.test';
+  document.baseURI = 'https://player.example.test/?playback-diagnostics=1';
+  document.hidden = false;
   document.createElement = () => new Element();
   document.querySelector = selector => {
     if (!elements.has(selector)) elements.set(selector, new Element());
@@ -75,19 +77,33 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   const queryStrings = [];
   const moves = [];
   const audioRequests = [];
+  const diagnostics = [];
+  let elapsedMs = 0;
   const storage = new Map();
   storage.set('reader-by-ear:position', JSON.stringify({
     article: 'first', version: 'legacy', part: 'body', seconds: 12, chunkSeconds: 12, chunk: 0,
   }));
   storage.set('reader-by-ear:playback-preferences', JSON.stringify({ voiceEn: 'Puck' }));
+  storage.set('reader-by-ear:playback-speed', '1.25');
   let canArchive = false;
+  let pendingTitleBuffer;
   const articles = ['first', 'missing-one', 'missing-two', 'last'].map(id => ({
     id, title: id, readerUrl: `https://read.readwise.io/read/${id}`,
   }));
   const fetch = async (input, options = {}) => {
     if (input === '/api/inbox') return Response.json({ articles });
+    if (input === '/api/playback-diagnostics') {
+      diagnostics.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
     if (input.startsWith('/api/audio/')) {
       audioRequests.push(input);
+      if (input === '/api/audio/first/title-continued') {
+        pendingTitleBuffer = options.signal;
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+        });
+      }
       return new Response(new Uint8Array([1, 2, 3]), {
         status: options.headers?.Range ? 206 : 200,
         headers: { 'Content-Type': 'audio/mpeg' },
@@ -102,15 +118,17 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
     getRequests.push(id);
     queryStrings.push(url.search);
     const article = articles.find(item => item.id === id);
-    const tracks = id.startsWith('missing') ? [] : ['title', 'summary'].map(part => ({
-      part, chunk: 0, url: `/api/audio/${id}/${part}`,
-    }));
+    const tracks = id.startsWith('missing') ? [] : [
+      { part: 'title', chunk: 0, url: `/api/audio/${id}/title` },
+      { part: 'title', chunk: 1, url: `/api/audio/${id}/title-continued` },
+      { part: 'summary', chunk: 0, url: `/api/audio/${id}/summary` },
+    ];
     return Response.json({ ...article, tracks, version: id, summarySource: tracks.length ? 'generated' : 'none' });
   };
   const code = await readFile(new URL('../player/index.js', import.meta.url), 'utf8');
   runInNewContext(code.replace(/^import .*;$/gm, ''), {
     document, window: new EventTarget(), navigator: {}, URL, URLSearchParams, AbortController, AbortSignal, fetch,
-    chirpVoices, playbackPreferences,
+    chirpVoices, playbackPreferences, performance: { now: () => elapsedMs },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -119,7 +137,16 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   });
 
   await until(() => audio.src?.endsWith('/first/title'));
+  const speed = element('#playback-speed');
+  assert.equal(speed.value, '1.25');
+  assert.equal(audio.playbackRate, 1.25);
   await audio.play();
+  audio.currentTime = 10;
+  speed.value = '1.5';
+  speed.dispatchEvent(new Event('change'));
+  assert.equal(audio.playbackRate, 1.5);
+  assert.equal(audio.currentTime, 10);
+  assert.equal(audio.paused, false);
   await until(() => getRequests.includes('missing-one'));
   assert.deepEqual(getRequests, ['first', 'missing-one']);
   assert.deepEqual(queryStrings, ['?voiceEn=Puck', '?voiceEn=Puck']);
@@ -135,14 +162,45 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   assert.deepEqual(JSON.parse(storage.get('reader-by-ear:playback-preferences')), {
     summaryLanguage: 'ja-JP', voiceJa: 'Kore', voiceEn: 'Orus',
   });
+  await until(() => pendingTitleBuffer);
+  document.hidden = true;
+  audio.finish();
+  await until(() => !audio.paused && audio.currentTime === 0);
+  assert.ok(audio.src.endsWith('/first/title-continued'));
+  assert.equal(pendingTitleBuffer.aborted, true);
+  assert.equal(element('#part').textContent, 'Title');
+  assert.equal(audio.playbackRate, 1.5);
+  document.hidden = false;
   audio.finish();
   await until(() => element('#part').textContent === 'Summary' && !audio.paused);
+  assert.equal(audio.playbackRate, 1.5);
   audio.dispatchEvent(new Event('loadedmetadata'));
   audio.currentTime = 12;
+  assert.equal(element('#mark-audio-cut').hidden, false);
+  assert.deepEqual(diagnostics, []);
+  audio.readyState = 2;
+  audio.dispatchEvent(new Event('waiting'));
+  audio.dispatchEvent(new Event('waiting'));
+  elapsedMs = 300;
+  audio.readyState = 4;
+  audio.dispatchEvent(new Event('playing'));
+  element('#mark-audio-cut').dispatchEvent(new Event('click'));
+  assert.deepEqual(diagnostics.map(({ event, waitMs, position, readyState, part }) =>
+    [event, waitMs, position, readyState, part]), [
+    ['waiting', 0, 12, 2, 'summary'],
+    ['resumed', 300, 12, 4, 'summary'],
+    ['heard-cut', 0, 12, 4, 'summary'],
+  ]);
   const link = element('#open-reader');
   assert.equal(link.href, 'https://read.readwise.io/read/first');
   link.dispatchEvent(new Event('click'));
   assert.equal(audio.paused, true);
+  speed.value = '2';
+  speed.dispatchEvent(new Event('change'));
+  assert.equal(audio.playbackRate, 2);
+  assert.equal(audio.paused, true);
+  assert.equal(audio.currentTime, 12);
+  assert.equal(storage.get('reader-by-ear:playback-speed'), '2');
   assert.equal(JSON.parse(storage.get('reader-by-ear:position')).seconds, 12);
   assert.deepEqual(moves, []);
   // A queued ended event during the handoff must not archive the article.
@@ -169,4 +227,5 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   ]);
   assert.equal(audioRequests.some(url => /body|missing/.test(url)), false);
   assert.equal(link.href, 'https://read.readwise.io/read/last');
+  assert.equal(audio.playbackRate, 2);
 });

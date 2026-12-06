@@ -14,7 +14,18 @@
       <h2 id="episode">Reader Inbox</h2>
       <p id="part" hidden></p>
       <audio id="player" controls preload="auto" aria-label="Article audio" hidden></audio>
+      <div id="speed-control" hidden>
+        <label for="playback-speed">Playback speed</label>
+        <select id="playback-speed">
+          <option value="0.75">0.75×</option>
+          <option value="1">1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </div>
       <p id="position" hidden></p>
+      <button id="mark-audio-cut" type="button" hidden disabled>Mark audio cut</button>
       <div class="actions">
         <button id="later" type="button" disabled>Later</button>
         <button id="archive" type="button" disabled>Skip and archive</button>

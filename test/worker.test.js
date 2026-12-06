@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { exportJWK, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
+import { prepareEpisode, trackKey } from '../src/audio.js';
+import { hash } from '../src/hash.js';
+import { playbackPreferences } from '../src/preferences.js';
+import { getNarrationSummary } from '../src/summary.js';
 import { createSynthesizer, detectLanguage, splitText, voiceSettings } from '../src/tts.js';
 import worker from '../src/worker.js';
 
@@ -41,19 +45,58 @@ test('Chirp retries a rejected long sentence with shorter sentences and the same
   assert.equal(prose(repaired), prose(long));
 });
 
+test('WaveNet reads the original text when the shorter Chirp retry is also rejected', async t => {
+  const requests = [];
+  const warn = t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    requests.push(JSON.parse(options.body));
+    const reason = {
+      1: 'This request contains sentences that are too long.',
+      2: 'The payload size is invalid.',
+    }[requests.length];
+    return reason ? Response.json({
+      error: { status: 'INVALID_ARGUMENT', message: reason + ' Private narration.' },
+    }, { status: 400 }) : Response.json({ audioContent: 'AQID' });
+  });
+  const text = '新しい研究施設では地域の利用者からの質問に対応しています、'.repeat(12) + 'という報告です。';
+  const synthesize = createSynthesizer({}, async () => 'token');
+  const settings = voiceSettings('ja-JP', {}, 'Kore');
+  assert.deepEqual((await synthesize(text, 'ja-JP', settings)).bytes, Uint8Array.of(1, 2, 3));
+  assert.deepEqual(requests.map(request => request.voice.name), [
+    'ja-JP-Chirp3-HD-Kore', 'ja-JP-Chirp3-HD-Kore', 'ja-JP-Wavenet-C',
+  ]);
+  assert.notEqual(requests[1].input.text, text);
+  assert.equal(requests[2].input.text, text);
+  const logs = warn.mock.calls.map(call => call.arguments[1]);
+  assert.deepEqual(logs.map(log => [log.attempt, log.googleStatus, log.reason]), [
+    ['original', 'INVALID_ARGUMENT', 'sentence-too-long'],
+    ['shorter-sentences', 'INVALID_ARGUMENT', 'input-size'],
+  ]);
+  assert.equal(logs[0].inputBytes, Buffer.byteLength(text));
+  assert.ok(logs[1].longestSentenceBytes < logs[0].longestSentenceBytes);
+  assert.doesNotMatch(JSON.stringify(logs), /Private narration/);
+});
+
 function mockBucket() {
   const objects = new Map();
+  let version = 0;
   return {
     async head(key) {
       return objects.get(key)?.metadata ?? null;
     },
     async put(key, value, options) {
-      if (options?.onlyIf?.etagDoesNotMatch === '*' && objects.has(key)) return null;
+      const condition = options?.onlyIf;
+      if (condition?.etagDoesNotMatch === '*' && objects.has(key)) return null;
+      if (condition?.etagMatches && condition.etagMatches !== objects.get(key)?.metadata.etag) return null;
       const body = Buffer.from(value);
+      const etag = String(++version);
       const metadata = {
+        key,
         size: body.length,
-        httpEtag: '"test-etag"',
+        etag,
+        httpEtag: `"${etag}"`,
         httpMetadata: options?.httpMetadata,
+        customMetadata: options?.customMetadata,
       };
       objects.set(key, { body, metadata });
       return metadata;
@@ -61,12 +104,73 @@ function mockBucket() {
     async get(key, { range } = {}) {
       const stored = objects.get(key);
       if (!stored) return null;
-      return new Response(range
+      return Object.assign(new Response(range
         ? stored.body.subarray(range.offset, range.offset + range.length)
-        : stored.body);
+        : stored.body), stored.metadata);
+    },
+    async list({ prefix, cursor }) {
+      const keys = [...objects.keys()].filter(key => key.startsWith(prefix) && (!cursor || key > cursor)).sort();
+      const page = keys.slice(0, 2);
+      return {
+        objects: page.map(key => objects.get(key).metadata),
+        truncated: keys.length > page.length,
+        cursor: page.at(-1),
+      };
+    },
+    async delete(keys) {
+      for (const key of [keys].flat()) objects.delete(key);
     },
   };
 }
+
+test('Luna uses the OpenRouter secret, caches by model, and falls back to Reader on failure', async t => {
+  const requests = [];
+  const article = { id: 'summary-fixture', title: 'Article', body: 'Original article body.', summary: 'Reader fallback.' };
+  const env = {
+    AUDIO: mockBucket(),
+    AI: {
+      async run(model) {
+        assert.equal(model, '@cf/openai/gpt-oss-120b');
+        return { response: { types: ['news'], summary: 'Workers AI summary.' } };
+      },
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    assert.equal(input, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(options.headers.Authorization, 'Bearer fixture-key');
+    assert.equal(options.method, 'POST');
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    if (requests.length === 2) return Response.json({}, { status: 429 });
+    return Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: '{"types":["news"],"summary":"Luna summary."}' } }],
+    });
+  });
+
+  assert.equal((await getNarrationSummary(article, 'en-US', env)).text, 'Workers AI summary.');
+  env.OPENROUTER_API_KEY = 'fixture-key';
+  assert.deepEqual(await getNarrationSummary(article, 'en-US', env), { text: 'Luna summary.', source: 'generated' });
+  assert.equal((await getNarrationSummary(article, 'en-US', env)).text, 'Luna summary.');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].model, 'openai/gpt-6-luna');
+  assert.deepEqual(requests[0].reasoning, { effort: 'low' });
+  assert.deepEqual(requests[0].provider, {
+    order: ['openai'], allow_fallbacks: false, require_parameters: true,
+  });
+  assert.equal(requests[0].response_format.type, 'json_schema');
+  assert.equal(JSON.parse(requests[0].messages[1].content).body, article.body);
+
+  const revised = { ...article, body: 'Revised article body.' };
+  assert.deepEqual(await getNarrationSummary(revised, 'en-US', env), { text: article.summary, source: 'reader' });
+  env.SUMMARY_TIMEOUT_MS = 5;
+  const abort = t.mock.method(globalThis, 'fetch', (_, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  assert.deepEqual(await getNarrationSummary(revised, 'en-US', env), { text: article.summary, source: 'reader' });
+  assert.equal(abort.mock.calls[0].arguments[1].signal.aborted, true);
+  env.SUMMARY_MODEL = '@cf/openai/gpt-oss-120b';
+  assert.equal((await getNarrationSummary(article, 'en-US', env)).text, 'Workers AI summary.');
+});
 
 test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', async t => {
   const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
@@ -168,6 +272,22 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   assert.equal((await invoke('/', '')).status, 403);
   assert.equal((await invoke('/assets/main.js', otherToken)).status, 403);
   assert.equal((await invoke('/api/inbox', wrongAudience)).status, 403);
+  const diagnostic = JSON.stringify({
+    event: 'heard-cut', part: 'summary', waitMs: 0, position: 12, speed: 1, readyState: 4,
+    hidden: false, source: 'buffer', articleTitle: 'Do not log me',
+  });
+  const report = (token, origin) => invoke('/api/playback-diagnostics', token, {
+    method: 'POST',
+    body: diagnostic,
+    headers: { Origin: origin, 'Content-Length': String(Buffer.byteLength(diagnostic)) },
+  });
+  assert.equal((await report(otherToken, 'https://reader.example.test')).status, 403);
+  assert.equal((await report(ownerToken, 'https://other.example.test')).status, 400);
+  const log = t.mock.method(console, 'info', () => {});
+  assert.equal((await report(ownerToken, 'https://reader.example.test')).status, 204);
+  assert.equal(log.mock.calls[0].arguments[1].position, 12);
+  assert.equal(log.mock.calls[0].arguments[1].articleTitle, undefined);
+  log.mock.restore();
   assert.equal(await (await invoke('/')).text(), 'protected page');
   const { articles } = await (await invoke('/api/inbox')).json();
   assert.deepEqual(articles.map(item => item.id), ['older', 'newer']);
@@ -322,4 +442,145 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
     { location: 'later' }, { location: 'later' }, { location: 'later' }, { location: 'archive' },
   ]);
   assert.deepEqual((await (await invoke('/api/inbox')).json()).articles, []);
+});
+
+test('scheduled retention confirms Reader membership, backfills legacy files and retries deletion', async t => {
+  const AUDIO = mockBucket();
+  const env = { AUDIO, READWISE_TOKEN: 'test-token', AUDIO_RETENTION_DAYS: '2' };
+  const day = 86_400_000;
+  const start = Date.UTC(2026, 11, 3);
+  const run = days => worker.scheduled({ scheduledTime: start + day * days }, env);
+  const clock = id => `audio-retention/${id}`;
+  const location = new Map([
+    ['keep', 'new'], ['back', 'new'], ['archived', 'new'], ['later', 'later'],
+  ]);
+  let firstPage = [];
+  let pageFailure = false;
+  let backDuringRecheck = false;
+  let failLookup = false;
+  const lookups = [];
+  t.mock.method(globalThis, 'fetch', async input => {
+    const { searchParams } = new URL(input);
+    const id = searchParams.get('id');
+    const documents = ids => ids.map(id => ({ id, location: location.get(id) }));
+    if (id) {
+      lookups.push(id);
+      if (id === 'back' && backDuringRecheck) location.set(id, 'new');
+      if (id === 'later' && failLookup) return new Response(null, { status: 429 });
+      return Response.json({ results: location.has(id) ? documents([id]) : [] });
+    }
+    assert.equal(searchParams.get('location'), 'new');
+    if (!searchParams.has('pageCursor')) {
+      return Response.json({ results: documents(firstPage), nextPageCursor: 'rest' });
+    }
+    if (pageFailure) return new Response(null, { status: 429 });
+    return Response.json({
+      results: documents([...location].filter(([id, place]) => place === 'new' && !firstPage.includes(id)).map(([id]) => id)),
+    });
+  });
+
+  async function cache(id, tag = 'original', legacy = false) {
+    const settings = voiceSettings('en-US', { TTS_VOICE_EN: 'en-US-Wavenet-D' });
+    const track = { part: 'summary', chunk: 0, text: `Article text: ${tag}` };
+    track.key = await trackKey(id, track, settings);
+    const audio = `audio/${track.key}.mp3`;
+    const source = `episodes/${await hash([track.key])}.json`;
+    const metadata = legacy ? {} : { customMetadata: { articleId: id } };
+    await AUDIO.put(source, JSON.stringify({ tracks: [track], settings }), metadata);
+    await AUDIO.put(audio, 'MP3', metadata);
+    return { audio, source };
+  }
+
+  const kept = await cache('keep');
+  const archived = await cache('archived');
+  const legacy = await cache('archived', 'old voice', true);
+  const later = await cache('later');
+  const removed = await cache('removed');
+  const back = await cache('back');
+  const unlinked = await cache('unknown', 'unknown', true);
+  await AUDIO.put('audio/unlinked.mp3', 'MP3');
+  const log = t.mock.method(console, 'info', () => {});
+  t.mock.method(console, 'warn', () => {});
+  firstPage = ['archived'];
+  pageFailure = true;
+  await assert.rejects(run(0), /rate limiting/);
+  assert.equal((await AUDIO.head(legacy.source)).customMetadata, undefined);
+  assert.equal(await AUDIO.head(clock('later')), null);
+  assert.deepEqual(lookups, []);
+
+  pageFailure = false;
+  location.set('archived', 'archive');
+  location.set('back', 'later');
+  firstPage = [];
+  await run(0);
+  assert.equal((await AUDIO.head(legacy.source)).customMetadata.articleId, 'archived');
+  assert.equal((await AUDIO.head(clock('archived'))).customMetadata.absentSince, String(start));
+  assert.equal(await AUDIO.head(clock('keep')), null);
+  assert.ok(log.mock.calls.some(call => call.arguments[1]?.manifests === 1 && call.arguments[1]?.audio === 2));
+  await run(1);
+  assert.ok(await AUDIO.head(archived.audio));
+  assert.deepEqual(lookups, []);
+
+  pageFailure = true;
+  firstPage = ['back'];
+  location.set('back', 'new');
+  await assert.rejects(run(2), /rate limiting/);
+  assert.ok(await AUDIO.head(clock('back')));
+  assert.ok(await AUDIO.head(archived.audio));
+  assert.deepEqual(lookups, []);
+
+  pageFailure = false;
+  firstPage = [];
+  location.set('back', 'later');
+  backDuringRecheck = true;
+  failLookup = true;
+  const remove = AUDIO.delete.bind(AUDIO);
+  const partial = t.mock.method(AUDIO, 'delete', async keys => {
+    if (Array.isArray(keys) && keys.includes(archived.audio)) {
+      await remove(archived.audio);
+      throw new Error('Partial R2 failure');
+    }
+    await remove(keys);
+  });
+  await assert.rejects(run(2), AggregateError);
+  assert.equal(await AUDIO.head(archived.audio), null);
+  assert.ok(await AUDIO.head(legacy.audio));
+  assert.ok(await AUDIO.head(archived.source));
+  assert.ok(await AUDIO.head(clock('archived')));
+  assert.equal(await AUDIO.head(removed.audio), null);
+  assert.equal(await AUDIO.head(removed.source), null);
+  assert.ok(await AUDIO.head(later.audio));
+  assert.ok(await AUDIO.head(back.audio));
+  assert.equal(await AUDIO.head(clock('back')), null);
+
+  partial.mock.restore();
+  backDuringRecheck = false;
+  failLookup = false;
+  location.set('back', 'archive');
+  await run(3);
+  for (const file of [archived, legacy, later]) {
+    assert.equal(await AUDIO.head(file.source), null);
+    assert.equal(await AUDIO.head(file.audio), null);
+  }
+  assert.equal((await AUDIO.head(clock('back'))).customMetadata.absentSince, String(start + day * 3));
+  for (const file of [kept, back, unlinked]) {
+    assert.ok(await AUDIO.head(file.source));
+    assert.ok(await AUDIO.head(file.audio));
+  }
+  assert.ok(await AUDIO.head('audio/unlinked.mp3'));
+
+  const article = { id: 'regenerate', title: 'Example', summary: 'Example summary' };
+  const prepare = () => prepareEpisode(article, env, playbackPreferences());
+  const first = await prepare();
+  const manifestKey = `episodes/${first.version}.json`;
+  const raw = await (await AUDIO.get(manifestKey)).text();
+  await AUDIO.put(manifestKey, raw);
+  await prepare();
+  assert.equal((await AUDIO.head(manifestKey)).customMetadata.articleId, article.id);
+  await run(4);
+  await run(6);
+  assert.equal(await AUDIO.head(manifestKey), null);
+  location.set(article.id, 'new');
+  assert.equal((await prepare()).version, first.version);
+  assert.ok(await AUDIO.head(manifestKey));
 });

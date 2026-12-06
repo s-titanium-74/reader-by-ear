@@ -6,6 +6,11 @@ const synthesizeUrl = 'https://texttospeech.googleapis.com/v1/text:synthesize';
 const encoder = new TextEncoder();
 const googleTtsByteLimit = 5_000;
 const chirpRetrySentenceBytes = 180;
+const waveNetFallback = { 'ja-JP': 'ja-JP-Wavenet-C', 'en-US': 'en-US-Wavenet-D' };
+const googleErrorStatuses = new Set([
+  'INVALID_ARGUMENT', 'RESOURCE_EXHAUSTED', 'UNAUTHENTICATED', 'PERMISSION_DENIED',
+  'FAILED_PRECONDITION', 'NOT_FOUND', 'DEADLINE_EXCEEDED', 'INTERNAL', 'UNAVAILABLE',
+]);
 let cachedToken;
 
 export function detectLanguage(text) {
@@ -136,10 +141,18 @@ async function googleToken(env) {
   return value;
 }
 
+function googleErrorReason(message) {
+  if (/sentences that are too long/i.test(message)) return 'sentence-too-long';
+  if (/bytes|payload size/i.test(message)) return 'input-size';
+  if (/quota|rate limit/i.test(message)) return 'quota';
+  if (/voice/i.test(message)) return 'voice';
+  return 'unclassified';
+}
+
 export function createSynthesizer(env, getToken = googleToken) {
   return async function synthesize(text, language, settings) {
     const token = await getToken(env);
-    const requestAudio = input => fetch(synthesizeUrl, {
+    const requestAudio = (input, voice = settings.voice, speakingRate = settings.speakingRate) => fetch(synthesizeUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -148,24 +161,49 @@ export function createSynthesizer(env, getToken = googleToken) {
       },
       body: JSON.stringify({
         input: { text: input },
-        voice: { languageCode: language, name: settings.voice },
-        audioConfig: { audioEncoding: settings.encoding, speakingRate: settings.speakingRate },
+        voice: { languageCode: language, name: voice },
+        audioConfig: { audioEncoding: settings.encoding, speakingRate },
       }),
       signal: AbortSignal.timeout(25_000),
     });
-    let response = await requestAudio(text);
-    let data = await response.json().catch(() => null);
+    const attemptAudio = async (input, attempt, voice = settings.voice, speakingRate) => {
+      const response = await requestAudio(input, voice, speakingRate);
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const error = data?.error;
+        const sentences = new Intl.Segmenter(language, { granularity: 'sentence' });
+        let longestSentenceBytes = 0;
+        for (const { segment } of sentences.segment(input)) {
+          longestSentenceBytes = Math.max(longestSentenceBytes, encoder.encode(segment.trim()).length);
+        }
+        // Provider error messages can include narration text. Log only classified fields.
+        console.warn('Google Text-to-Speech rejected audio request', {
+          status: response.status,
+          googleStatus: googleErrorStatuses.has(error?.status) ? error.status : undefined,
+          reason: googleErrorReason(error?.message ?? ''),
+          attempt,
+          voice,
+          inputBytes: encoder.encode(input).length,
+          longestSentenceBytes,
+        });
+      }
+      return { response, data };
+    };
+    let { response, data } = await attemptAudio(text, 'original');
     if (settings.model === 'chirp3-hd' && response.status === 400
-      && /sentences that are too long/i.test(data?.error?.message ?? '')) {
+      && googleErrorReason(data?.error?.message ?? '') === 'sentence-too-long') {
       const adjusted = shortenChirpSentences(text, language);
       if (adjusted !== text && encoder.encode(adjusted).length <= googleTtsByteLimit) {
-        response = await requestAudio(adjusted);
-        data = await response.json().catch(() => null);
+        ({ response, data } = await attemptAudio(adjusted, 'shorter-sentences'));
+      }
+      if (response.status === 400 && waveNetFallback[language]) {
+        const voice = waveNetFallback[language];
+        console.info('Falling back to WaveNet after Chirp rejected sentence length', { voice });
+        ({ response, data } = await attemptAudio(text, 'wavenet-fallback', voice, 1));
       }
     }
     if (response.status === 401 && cachedToken?.value === token) cachedToken = undefined;
     if (!response.ok) {
-      console.warn('Google Text-to-Speech rejected audio request', { status: response.status, voice: settings.voice });
       throw new RequestError(502, 'Google Text-to-Speech could not generate audio. Retry.');
     }
     const audioContent = data?.audioContent;

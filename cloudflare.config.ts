@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from 'cf/config';
+import { bindings, defineConfig, triggers } from 'cf/config';
 
 export default defineConfig({
   worker: {
@@ -15,5 +15,6 @@ export default defineConfig({
       AI: bindings.ai(),
     },
     observability: { enabled: true, traces: { enabled: true } },
+    triggers: [triggers.scheduled({ schedule: '0 18 * * *' })],
   },
 });

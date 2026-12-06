@@ -12,6 +12,11 @@
   margin-block-start: 0.75rem;
 }
 
+#speed-control {
+  margin-block: 0.5rem;
+}
+
+#speed-control select,
 #playback-settings select {
   font: inherit;
   padding: 0.5rem;

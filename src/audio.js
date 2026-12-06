@@ -3,6 +3,10 @@ import { RequestError } from './reader.js';
 import { getNarrationSummary } from './summary.js';
 import { createSynthesizer, detectLanguage, splitText, voiceSettings } from './tts.js';
 
+export function trackKey(articleId, { part, chunk, text }, settings) {
+  return hash([articleId, part, chunk, text, settings]);
+}
+
 export async function prepareEpisode(article, env, preferences) {
   const articleLanguage = detectLanguage(article.body || article.summary || article.title);
   const requestedLanguage = preferences.summaryLanguage === 'auto' ? articleLanguage : preferences.summaryLanguage;
@@ -18,16 +22,18 @@ export async function prepareEpisode(article, env, preferences) {
     const settings = partSettings[part];
     const chunks = splitText(text, settings.language);
     for (const [chunk, text] of chunks.entries()) {
-      const key = await hash([article.id, part, chunk, text, settings]);
-      tracks.push({ part, chunk, text, key });
+      const track = { part, chunk, text };
+      tracks.push({ ...track, key: await trackKey(article.id, track, settings) });
     }
   }
 
   const version = await hash(tracks.map(track => track.key));
   const sourceKey = `episodes/${version}.json`;
-  if (!await env.AUDIO.head(sourceKey)) {
+  const existing = await env.AUDIO.head(sourceKey);
+  if (!existing?.customMetadata?.articleId) {
     await env.AUDIO.put(sourceKey, JSON.stringify({ tracks, partSettings }), {
-      onlyIf: { etagDoesNotMatch: '*' },
+      onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: '*' },
+      customMetadata: { articleId: article.id },
     });
   }
 
@@ -53,7 +59,8 @@ function byteRange(header, size) {
 }
 
 export async function serveAudio(request, env, version, index) {
-  const source = await env.AUDIO.get(`episodes/${version}.json`);
+  const sourceKey = `episodes/${version}.json`;
+  const source = await env.AUDIO.get(sourceKey);
   if (!source) throw new RequestError(404, 'This episode is unavailable. Reload the player.');
   const { tracks, partSettings, settings: legacySettings } = await source.json();
   const track = tracks[index];
@@ -65,9 +72,15 @@ export async function serveAudio(request, env, version, index) {
     const settings = partSettings?.[track.part] ?? legacySettings;
     const synthesize = createSynthesizer(env);
     const { bytes, mediaType } = await synthesize(track.text, settings.language, settings);
+    const currentSource = await env.AUDIO.head(sourceKey);
+    if (!currentSource) {
+      throw new RequestError(404, 'This episode is unavailable. Reload the player.');
+    }
+    const { articleId } = currentSource.customMetadata ?? {};
     metadata = await env.AUDIO.put(key, bytes, {
       onlyIf: { etagDoesNotMatch: '*' },
       httpMetadata: { contentType: mediaType },
+      customMetadata: articleId ? { articleId } : undefined,
     }) ?? await env.AUDIO.head(key);
   }
   if (!metadata) throw new RequestError(404, 'This audio chunk is not ready.');
