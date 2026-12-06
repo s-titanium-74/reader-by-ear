@@ -2,6 +2,34 @@
   display: none !important;
 }
 
+#episode-transport {
+  max-inline-size: 30rem;
+}
+
+#episode-timeline {
+  inline-size: 100%;
+  min-block-size: 2rem;
+  margin: 0;
+}
+
+.episode-times {
+  display: flex;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+
+.episode-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-block-start: 0.5rem;
+}
+
+.episode-buttons button {
+  flex: 1 1 auto;
+  min-block-size: 2.75rem;
+}
+
 .playback-settings {
   margin-block-start: 0.75rem;
 }

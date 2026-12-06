@@ -8,6 +8,7 @@ import { chirpVoices, playbackPreferences } from '../src/preferences.js';
 class Element extends EventTarget {
   children = [];
   append(child) { this.children.push(child); }
+  setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   hasAttribute(name) { return name in this; }
 }
@@ -53,6 +54,22 @@ class AudioElement extends Element {
   }
 }
 
+const code = (await readFile(new URL('../player/index.js', import.meta.url), 'utf8')).replace(/^import .*;$/gm, '');
+
+function runPlayer({ document, fetch, storage, performance }) {
+  const window = new EventTarget();
+  runInNewContext(code, {
+    document, window, navigator: {}, URL, URLSearchParams, AbortController, AbortSignal, Blob, fetch,
+    chirpVoices, playbackPreferences, performance,
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+  });
+  return window;
+}
+
 async function until(condition) {
   for (let tick = 0; tick < 50; tick += 1) {
     if (condition()) return;
@@ -67,7 +84,7 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   const document = new EventTarget();
   document.baseURI = 'https://player.example.test/?playback-diagnostics=1';
   document.hidden = false;
-  document.createElement = () => new Element();
+  document.createElement = tag => tag === 'audio' ? new AudioElement() : new Element();
   document.querySelector = selector => {
     if (!elements.has(selector)) elements.set(selector, new Element());
     return elements.get(selector);
@@ -98,7 +115,7 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
     }
     if (input.startsWith('/api/audio/')) {
       audioRequests.push(input);
-      if (input === '/api/audio/first/title-continued') {
+      if (input === '/api/audio/first/title-continued' && !options.headers?.Range) {
         pendingTitleBuffer = options.signal;
         return new Promise((_, reject) => {
           options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
@@ -125,16 +142,7 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
     ];
     return Response.json({ ...article, tracks, version: id, summarySource: tracks.length ? 'generated' : 'none' });
   };
-  const code = await readFile(new URL('../player/index.js', import.meta.url), 'utf8');
-  runInNewContext(code.replace(/^import .*;$/gm, ''), {
-    document, window: new EventTarget(), navigator: {}, URL, URLSearchParams, AbortController, AbortSignal, fetch,
-    chirpVoices, playbackPreferences, performance: { now: () => elapsedMs },
-    localStorage: {
-      getItem: key => storage.get(key) ?? null,
-      setItem: (key, value) => storage.set(key, value),
-      removeItem: key => storage.delete(key),
-    },
-  });
+  runPlayer({ document, fetch, storage, performance: { now: () => elapsedMs } });
 
   await until(() => audio.src?.endsWith('/first/title'));
   const speed = element('#playback-speed');
@@ -228,4 +236,114 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
   assert.equal(audioRequests.some(url => /body|missing/.test(url)), false);
   assert.equal(link.href, 'https://read.readwise.io/read/last');
   assert.equal(audio.playbackRate, 2);
+});
+
+test('the episode timeline and 15-second controls share seeking across chunks and restore the position', async () => {
+  const storage = new Map();
+  const moves = [];
+  const article = { id: 'long', title: 'Long article' };
+  const tracks = [
+    { part: 'title', chunk: 0, url: '/api/audio/title' },
+    { part: 'summary', chunk: 0, url: '/api/audio/summary' },
+    { part: 'summary', chunk: 1, url: '/api/audio/summary-continued' },
+  ];
+  const lengths = [8, 42, 33];
+  let needsRetry = true;
+  function testAudio() {
+    const audio = new AudioElement();
+    Object.defineProperty(audio, 'src', {
+      get: () => audio.source,
+      set(value) {
+        audio.source = value;
+        audio.currentTime = 0;
+        audio.ended = false;
+        const index = tracks.findIndex(track => value.endsWith(track.url));
+        queueMicrotask(() => {
+          if (audio.src !== value) return;
+          audio.duration = lengths[index];
+          audio.dispatchEvent(new Event('loadedmetadata'));
+        });
+      },
+    });
+    return audio;
+  }
+  const fetch = async (input, options = {}) => {
+    if (input === '/api/inbox') return Response.json({ articles: [article] });
+    if (options.method === 'PATCH') {
+      moves.push(input);
+      return Response.json({ location: 'archive' });
+    }
+    if (input.startsWith('/api/audio/')) {
+      if (input === tracks[2].url && needsRetry) {
+        needsRetry = false;
+        return new Response(null, { status: 503 });
+      }
+      return new Response(new Uint8Array([1]), { status: 206 });
+    }
+    return Response.json({ ...article, tracks, version: 'long-v1', summarySource: 'reader' });
+  };
+  function openPlayer() {
+    const audio = testAudio();
+    const elements = new Map([['#player', audio]]);
+    const document = new EventTarget();
+    document.baseURI = 'https://player.example.test/';
+    document.createElement = tag => tag === 'audio' ? testAudio() : new Element();
+    document.querySelector = id => {
+      if (!elements.has(id)) elements.set(id, new Element());
+      return elements.get(id);
+    };
+    const element = document.querySelector;
+    const window = runPlayer({ document, fetch, storage });
+    return { audio, element, window, click: id => element(id).dispatchEvent(new Event('click')) };
+  }
+
+  const { audio, element, window, click } = openPlayer();
+  const timeline = element('#episode-timeline');
+  const elapsed = element('#episode-elapsed');
+  await until(() => element('#retry-timeline').hidden === false);
+  assert.equal(timeline.disabled, true);
+  click('#retry-timeline');
+  await until(() => timeline.disabled === false);
+  assert.equal(element('#episode-duration').textContent, '1:23');
+
+  click('#toggle-playback');
+  click('#forward-15');
+  await until(() => audio.src.endsWith(tracks[1].url) && audio.currentTime === 7);
+  assert.equal(audio.paused, false);
+  assert.equal(elapsed.textContent, '0:15');
+  audio.finish();
+  await until(() => audio.src.endsWith(tracks[2].url) && !audio.paused);
+  assert.equal(elapsed.textContent, '0:50');
+  click('#back-15');
+  await until(() => audio.src.endsWith(tracks[1].url) && audio.currentTime === 27);
+  assert.equal(audio.paused, false);
+  assert.equal(elapsed.textContent, '0:35');
+
+  click('#toggle-playback');
+  timeline.value = 2;
+  timeline.dispatchEvent(new Event('input'));
+  assert.equal(elapsed.textContent, '0:02');
+  assert.equal(audio.currentTime, 27);
+  timeline.dispatchEvent(new Event('change'));
+  await until(() => audio.src.endsWith(tracks[0].url) && audio.currentTime === 2);
+  assert.equal(audio.paused, true);
+  click('#back-15');
+  assert.equal(audio.currentTime, 0);
+
+  timeline.value = 75;
+  timeline.dispatchEvent(new Event('change'));
+  await until(() => audio.src.endsWith(tracks[2].url) && audio.currentTime === 25);
+  assert.equal(audio.paused, true);
+  window.dispatchEvent(new Event('pagehide'));
+  const restored = openPlayer();
+  await until(() => restored.element('#episode-timeline').disabled === false);
+  assert.equal(restored.audio.currentTime, 25);
+  assert.equal(restored.element('#episode-elapsed').textContent, '1:15');
+  assert.equal(restored.audio.paused, true);
+  restored.click('#toggle-playback');
+  restored.click('#forward-15');
+  assert.equal(restored.audio.currentTime, 33);
+  assert.equal(restored.audio.paused, true);
+  restored.audio.finish();
+  assert.deepEqual(moves, []);
 });
