@@ -7,7 +7,8 @@ import { chirpVoices, playbackPreferences } from '../src/preferences.js';
 
 class Element extends EventTarget {
   children = [];
-  append(child) { this.children.push(child); }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   hasAttribute(name) { return name in this; }
@@ -136,15 +137,23 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
     queryStrings.push(url.search);
     const article = articles.find(item => item.id === id);
     const tracks = id.startsWith('missing') ? [] : [
-      { part: 'title', chunk: 0, url: `/api/audio/${id}/title` },
-      { part: 'title', chunk: 1, url: `/api/audio/${id}/title-continued` },
-      { part: 'summary', chunk: 0, url: `/api/audio/${id}/summary` },
+      { part: 'title', chunk: 0, text: `${id} title`, url: `/api/audio/${id}/title` },
+      { part: 'title', chunk: 1, text: 'Continued title', url: `/api/audio/${id}/title-continued` },
+      { part: 'summary', chunk: 0, text: `${id} summary`, url: `/api/audio/${id}/summary` },
     ];
-    return Response.json({ ...article, tracks, version: id, summarySource: tracks.length ? 'generated' : 'none' });
+    return Response.json({ ...article, body: `${id} body`, tracks, version: id, summarySource: tracks.length ? 'generated' : 'none' });
   };
   runPlayer({ document, fetch, storage, performance: { now: () => elapsedMs } });
 
   await until(() => audio.src?.endsWith('/first/title'));
+  const transcript = element('#transcript-content');
+  const sectionTexts = content => content.children.map(section => section.children.map(child => child.textContent));
+  assert.equal(element('#transcript').hidden, false);
+  assert.deepEqual(sectionTexts(transcript), [
+    ['Title', 'first title', 'Continued title'],
+    ['Summary', 'first summary'],
+    ['Article body (for reading)', 'first body'],
+  ]);
   const speed = element('#playback-speed');
   assert.equal(speed.value, '1.25');
   assert.equal(audio.playbackRate, 1.25);
@@ -233,6 +242,18 @@ test('opening Reader pauses, and advancing skips unsummarized articles without m
     'https://read.readwise.io/read/missing-one',
     'https://read.readwise.io/read/missing-two',
   ]);
+  assert.deepEqual(sectionTexts(transcript), [
+    ['Title', 'last title', 'Continued title'],
+    ['Summary', 'last summary'],
+    ['Article body (for reading)', 'last body'],
+  ]);
+  const skippedTranscript = element('#skipped-links').children[0].children[1];
+  skippedTranscript.dispatchEvent(new Event('toggle'));
+  assert.deepEqual(sectionTexts(skippedTranscript.children[1]), [
+    ['Title', 'missing-one'],
+    ['Article body (for reading)', 'missing-one body'],
+  ]);
+  assert.equal(audio.paused, false);
   assert.equal(audioRequests.some(url => /body|missing/.test(url)), false);
   assert.equal(link.href, 'https://read.readwise.io/read/last');
   assert.equal(audio.playbackRate, 2);

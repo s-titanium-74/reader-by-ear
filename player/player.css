@@ -30,6 +30,42 @@
   min-block-size: 2.75rem;
 }
 
+.transcript > summary {
+  padding-block: 0.75rem;
+  cursor: pointer;
+}
+
+#transcript[open] > summary span:first-child,
+#transcript:not([open]) > summary span:last-child {
+  display: none;
+}
+
+.transcript-content {
+  box-sizing: border-box;
+  max-inline-size: 65ch;
+  max-block-size: 50vh;
+  max-block-size: 50svh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid;
+  padding: 0.75rem;
+  line-height: 1.5;
+}
+
+.transcript-content h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.transcript-content section + section {
+  margin-block-start: 1rem;
+}
+
+.transcript-content p {
+  margin-block: 0.5rem 0;
+  white-space: pre-wrap;
+}
+
 .playback-settings {
   margin-block-start: 0.75rem;
 }

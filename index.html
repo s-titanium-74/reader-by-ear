@@ -46,9 +46,14 @@
         <button id="retry" type="button" hidden>Retry</button>
       </div>
       <p id="status" role="status">Loading Inbox…</p>
+      <details id="transcript" class="transcript" hidden>
+        <summary><span>Show transcript</span><span>Hide transcript</span></summary>
+        <div id="transcript-content" class="transcript-content" tabindex="0" role="region"
+          aria-label="Article transcript"></div>
+      </details>
       <p id="skipped" role="status" hidden></p>
       <details id="skipped-articles" hidden>
-        <summary>Open skipped articles in Reader</summary>
+        <summary>Articles skipped without a summary</summary>
         <ul id="skipped-links"></ul>
       </details>
       <details class="playback-settings">
