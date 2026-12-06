@@ -19,6 +19,10 @@ The Worker serves the player, reads the Inbox, and streams WaveNet MP3 from priv
 | `GOOGLE_CLOUD_PROJECT` | Google Cloud project ID used for text-to-speech billing |
 | `TTS_VOICE_JA` | Optional, defaults to `ja-JP-Chirp3-HD-Charon` |
 | `TTS_VOICE_EN` | Optional, defaults to `en-US-Chirp3-HD-Charon` |
+| `AUDIO_RETENTION_DAYS` | Optional positive integer, defaults to `30` |
+| `OPENROUTER_API_KEY` | Optional Secret. Enables GPT-6 Luna for summaries by default. |
+
+The audio cache cleanup runs daily at 18:00 UTC. Retention starts at the first successful scan that finds an article outside the Inbox. Returning to the Inbox clears the timer. The Worker logs counts and sample R2 keys for legacy files whose article ownership it cannot verify.
 
 ## Verify the deployment
 

@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, jwksCache, jwtVerify } from 'jose';
 import { prepareEpisode, serveAudio } from './audio.js';
+import { expireAudio } from './audio-retention.js';
 import { playbackPreferences } from './preferences.js';
 import { getArticle, getInbox, moveArticle, RequestError } from './reader.js';
 
@@ -33,13 +34,38 @@ function errorResponse(status, message) {
   return Response.json({ error: message }, { status, headers: privateHeaders });
 }
 
+async function recordPlaybackDiagnostic(request) {
+  const length = Number(request.headers.get('Content-Length'));
+  if (request.headers.get('Origin') !== new URL(request.url).origin
+    || !Number.isInteger(length) || length < 1 || length > 1024) {
+    return errorResponse(400, 'Invalid playback diagnostic.');
+  }
+  const { event, part, waitMs, position, speed, readyState, hidden, source } = await request.json().catch(() => null) ?? {};
+  if (!['waiting', 'resumed', 'heard-cut'].includes(event)
+    || !['title', 'summary'].includes(part) || !['buffer', 'stream'].includes(source)
+    || ![0.75, 1, 1.25, 1.5, 2].includes(speed) || ![0, 1, 2, 3, 4].includes(readyState)
+    || !Number.isFinite(position) || position < 0 || position > 3600
+    || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 300_000 || typeof hidden !== 'boolean') {
+    return errorResponse(400, 'Invalid playback diagnostic.');
+  }
+  console.info('Playback diagnostic', { event, part, waitMs, position, speed, readyState, hidden, source });
+  return new Response(null, { status: 204, headers: privateHeaders });
+}
+
 export default {
+  async scheduled(controller, env) {
+    await expireAudio(env, controller.scheduledTime);
+  },
+
   async fetch(request, env) {
     if (!await isOwner(request, env)) return errorResponse(403, 'Owner sign-in required.');
 
     const { pathname, searchParams } = new URL(request.url);
     if (!pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
+      if (request.method === 'POST' && pathname === '/api/playback-diagnostics') {
+        return await recordPlaybackDiagnostic(request);
+      }
       if (request.method === 'GET' && pathname === '/api/inbox') {
         const articles = await getInbox(env.READWISE_TOKEN);
         return Response.json({ articles }, { headers: privateHeaders });

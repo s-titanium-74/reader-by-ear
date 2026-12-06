@@ -19,7 +19,30 @@ async function listDocuments(token, params) {
     throw new RequestError(503, 'Reader is rate limiting requests. Wait a moment and retry.');
   }
   if (!response.ok) throw new RequestError(502, 'Reader could not load the Inbox. Retry.');
-  return response.json();
+  const page = await response.json();
+  if (!Array.isArray(page?.results) || page.results.some(document =>
+    !document?.id || typeof document.id !== 'string'
+    || (!document.parent_id && typeof document.location !== 'string'))
+    || (page.nextPageCursor != null && typeof page.nextPageCursor !== 'string')) {
+    throw new RequestError(502, 'Reader returned an invalid document list. Retry.');
+  }
+  return page;
+}
+
+async function* documentPages(token, params) {
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await listDocuments(token, cursor ? { ...params, pageCursor: cursor } : params);
+    cursor = page.nextPageCursor;
+    if (seen.has(cursor)) throw new RequestError(502, 'Reader repeated a document list cursor. Retry.');
+    if (cursor) seen.add(cursor);
+    yield page.results;
+  } while (cursor);
+}
+
+function inInbox(document) {
+  return !document?.parent_id && document?.location === 'new';
 }
 
 function titleFor(document) {
@@ -34,18 +57,11 @@ function inboxDate(document) {
 
 export async function getInbox(token) {
   const documents = new Map();
-  let cursor;
-  do {
-    const params = { location: 'new' };
-    if (cursor) params.pageCursor = cursor;
-    const page = await listDocuments(token, params);
-    for (const document of page.results) {
-      if (!document.parent_id && document.location === 'new') {
-        documents.set(document.id, document);
-      }
+  for await (const page of documentPages(token, { location: 'new' })) {
+    for (const document of page) {
+      if (inInbox(document)) documents.set(document.id, document);
     }
-    cursor = page.nextPageCursor;
-  } while (cursor);
+  }
 
   return [...documents.values()]
     .sort((a, b) => inboxDate(a) - inboxDate(b) || a.id.localeCompare(b.id))
@@ -53,8 +69,14 @@ export async function getInbox(token) {
 }
 
 async function getDocument(token, id, params = {}) {
-  const page = await listDocuments(token, { id, ...params });
-  return page.results.find(item => item.id === id && !item.parent_id);
+  for await (const page of documentPages(token, { id, ...params })) {
+    const document = page.find(item => item.id === id);
+    if (document) return document.parent_id ? undefined : document;
+  }
+}
+
+export async function isInInbox(token, id) {
+  return inInbox(await getDocument(token, id));
 }
 
 export async function moveArticle(token, id, location) {

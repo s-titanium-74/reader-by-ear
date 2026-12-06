@@ -4,7 +4,11 @@ import { chirpVoices, playbackPreferences } from '../src/preferences.js';
 const partNames = { title: 'Title', summary: 'Summary' };
 const storageKey = 'reader-by-ear:position';
 const preferencesKey = 'reader-by-ear:playback-preferences';
+const speedKey = 'reader-by-ear:playback-speed';
+const speeds = [0.75, 1, 1.25, 1.5, 2];
 const audio = document.querySelector('#player');
+const speedControl = document.querySelector('#speed-control');
+const speedSelect = document.querySelector('#playback-speed');
 const title = document.querySelector('#episode');
 const partLabel = document.querySelector('#part');
 const position = document.querySelector('#position');
@@ -17,6 +21,8 @@ const skippedArticles = document.querySelector('#skipped-articles');
 const skippedLinks = document.querySelector('#skipped-links');
 const pauseButton = document.querySelector('#pause');
 const retryButton = document.querySelector('#retry');
+const markAudioCut = document.querySelector('#mark-audio-cut');
+const diagnosePlayback = new URL(document.baseURI).searchParams.get('playback-diagnostics') === '1';
 const settingsForm = document.querySelector('#playback-settings');
 const summaryLanguage = document.querySelector('#summary-language');
 const voiceJa = document.querySelector('#voice-ja');
@@ -39,10 +45,36 @@ let skippedCount = 0;
 let lastSavedSecond = -1;
 let sourceUrl;
 let bufferedTrack;
+let playingSource;
+let waitingSince = null;
 const manifests = new Map();
 const warmingEpisodes = new Set();
 const warmedTracks = new Map();
 let preferences = readPreferences();
+let speed = readSpeed();
+
+function readSpeed() {
+  try {
+    const stored = Number(localStorage.getItem(speedKey));
+    if (speeds.includes(stored)) return stored;
+  } catch {
+    // Playback settings are usable even when browser storage is blocked.
+  }
+  return 1;
+}
+
+function changeSpeed() {
+  const selected = Number(speedSelect.value);
+  if (!speeds.includes(selected)) return;
+  speed = selected;
+  audio.defaultPlaybackRate = speed;
+  audio.playbackRate = speed;
+  try {
+    localStorage.setItem(speedKey, String(speed));
+  } catch {
+    // Keep the rate for the rest of this session.
+  }
+}
 
 function readPreferences() {
   try {
@@ -193,6 +225,7 @@ function updateActions(item = episode) {
   laterButton.disabled = !canMove;
   archiveButton.disabled = !canMove;
   pauseButton.disabled = moving || !track;
+  markAudioCut.disabled = moving || !track;
   const readerUrl = moving ? undefined : episode?.readerUrl;
   readerLink.hidden = !readerUrl;
   if (readerUrl) readerLink.href = readerUrl;
@@ -207,12 +240,19 @@ function playCurrent() {
   resumeWhenVisible = false;
   if (!audio.hasAttribute('src')) return;
   const playingSelection = selection;
+  const startedHidden = document.hidden;
   audio.play().catch(error => {
     if (selection !== playingSelection || moving || retry || error.name === 'AbortError' || audio.error) return;
     if (!wantsPlayback || !audio.paused) return;
-    if (document.hidden && error.name === 'NotAllowedError') {
-      resumeWhenVisible = true;
-      return;
+    if (error.name === 'NotAllowedError') {
+      if (document.hidden) {
+        resumeWhenVisible = true;
+        return;
+      }
+      if (startedHidden) {
+        playCurrent();
+        return;
+      }
     }
     wantsPlayback = false;
     showStatus('Playback could not start. Press Play to continue.');
@@ -247,8 +287,12 @@ function showSkippedArticle({ title, readerUrl }) {
 function setAudioSource(url) {
   const previous = sourceUrl;
   sourceUrl = url;
+  playingSource = undefined;
+  waitingSince = null;
   if (url) {
+    audio.defaultPlaybackRate = speed;
     audio.src = url;
+    audio.playbackRate = speed;
   } else if (previous) {
     audio.removeAttribute('src');
     audio.load();
@@ -262,6 +306,7 @@ function stopTrack() {
   audio.pause();
   setAudioSource();
   audio.hidden = true;
+  speedControl.hidden = true;
   partLabel.hidden = true;
   position.hidden = true;
   if (mediaSession) mediaSession.playbackState = 'none';
@@ -322,6 +367,7 @@ async function selectTrack(index, start = 0, offset = 0) {
   partStart = start;
   offsetToSeek = offset;
   audio.hidden = false;
+  speedControl.hidden = false;
   partLabel.hidden = false;
   position.hidden = false;
   partLabel.textContent = partNames[track.part];
@@ -337,12 +383,16 @@ async function selectTrack(index, start = 0, offset = 0) {
   if (!buffered) discardBufferedTrack();
   const warm = buffered?.done ?? warmedTracks.get(track.url);
   let blob = buffered?.blob;
-  if (!blob && warm) {
+  // A hidden page can suspend fetch callbacks. Let the audio element load the track directly.
+  if (!blob && warm && !document.hidden) {
     setAudioSource();
     blob = await warm;
   }
   if (selected !== selection) return;
-  if (buffered && bufferedTrack === buffered) bufferedTrack = undefined;
+  if (buffered && bufferedTrack === buffered) {
+    if (!blob) buffered.controller.abort();
+    bufferedTrack = undefined;
+  }
   setAudioSource(blob ? URL.createObjectURL(blob) : new URL(track.url, document.baseURI).href);
   if (wantsPlayback) playCurrent();
 }
@@ -470,6 +520,24 @@ function isCurrentTrack() {
   return trackIndex >= 0 && sourceUrl && audio.currentSrc === sourceUrl;
 }
 
+function reportPlayback(event, waitMs = 0) {
+  if (!diagnosePlayback || !isCurrentTrack()) return;
+  const { part } = episode.tracks[trackIndex];
+  void fetch('/api/playback-diagnostics', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    keepalive: true,
+    body: JSON.stringify({
+      event, part, waitMs,
+      position: Math.round(audio.currentTime * 10) / 10,
+      speed,
+      readyState: audio.readyState,
+      hidden: document.hidden,
+      source: sourceUrl.startsWith('blob:') ? 'buffer' : 'stream',
+    }),
+  }).catch(() => {});
+}
+
 audio.addEventListener('loadedmetadata', () => {
   if (offsetToSeek === null || !isCurrentTrack()) return;
   if (offsetToSeek > 0) {
@@ -495,13 +563,30 @@ audio.addEventListener('playing', () => {
     return;
   }
   wantsPlayback = true;
+  if (diagnosePlayback) {
+    if (playingSource === sourceUrl && waitingSince !== null) {
+      reportPlayback('resumed', Math.min(300_000, Math.round(performance.now() - waitingSince)));
+    }
+    waitingSince = null;
+    playingSource = sourceUrl;
+  }
   resumeWhenVisible = false;
   if (!retry) showStatus('');
   if (mediaSession) mediaSession.playbackState = 'playing';
   prefetchSuccessors();
 });
+audio.addEventListener('waiting', () => {
+  if (!diagnosePlayback || waitingSince !== null || playingSource !== sourceUrl
+    || !isCurrentTrack() || audio.seeking || audio.paused) return;
+  waitingSince = performance.now();
+  reportPlayback('waiting');
+});
+audio.addEventListener('seeking', () => {
+  waitingSince = null;
+});
 audio.addEventListener('pause', () => {
   if (!isCurrentTrack() || !audio.paused) return;
+  waitingSince = null;
   if (!audio.ended && !resumeWhenVisible) {
     wantsPlayback = false;
     savePosition();
@@ -543,7 +628,11 @@ archiveButton.addEventListener('click', archiveCurrent);
 readerLink.addEventListener('click', pauseCurrent);
 pauseButton.addEventListener('click', pauseCurrent);
 retryButton.addEventListener('click', () => retry?.());
+markAudioCut.hidden = !diagnosePlayback;
+markAudioCut.addEventListener('click', () => reportPlayback('heard-cut'));
 settingsForm.addEventListener('submit', saveSettings);
+speedSelect.value = String(speed);
+speedSelect.addEventListener('change', changeSpeed);
 initSettings();
 setMediaAction('play', playCurrent);
 setMediaAction('pause', pauseCurrent);

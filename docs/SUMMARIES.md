@@ -4,11 +4,14 @@ The player reads the title and spoken summary, then advances after Reader confir
 
 The Worker defaults to the Chirp 3: HD Charon voice in English and Japanese. In **Playback settings**, choose the voice for each language and whether to generate the summary in the article's language, Japanese, or English. **Save for next article** applies the choices starting with the next article and remembers them in the browser. The title is read in the article's language.
 
-The Worker sends the title and extracted text to its Workers AI binding and caches successful summaries in R2. If generation fails, the player reads Reader's existing summary in the language it was written in. When neither summary is available, the player leaves the article in Reader's Inbox and proceeds to the next item. Audio preparation and prefetch cover the current title and summary and up to one upcoming article.
+The Worker sends the title and extracted text to GPT-6 Luna through OpenRouter when the OpenRouter secret is configured. It caches successful summaries in R2. If generation fails, the player reads Reader's existing summary in the language it was written in. When neither summary is available, the player leaves the article in Reader's Inbox and proceeds to the next item. Audio preparation and prefetch cover the current title and summary and up to one upcoming article.
+
+The prompt aims to keep short articles and simple updates under about 60 seconds, with no minimum, and targets 75–135 seconds for articles with more substance. For detailed articles, it asks for evidence and the conditions or trade-offs that affect the main point. These ranges guide generation at normal playback speed. Changing the prompt refreshes generated summaries when articles are next prepared.
 
 ## Configuration and benchmark
 
-- `SUMMARY_MODEL` selects the Workers AI model. The default is `@cf/openai/gpt-oss-120b`. Set it to `@cf/openai/gpt-oss-20b` to use the lighter model.
+- `OPENROUTER_API_KEY` is a Worker secret. With this secret, the default summary model is `openai/gpt-6-luna`. Without it, the default is `@cf/openai/gpt-oss-120b` through Workers AI.
+- `SUMMARY_MODEL` overrides the default. Use `openai/gpt-6-luna` for OpenRouter or a Workers AI model ID such as `@cf/openai/gpt-oss-120b`. Changing models generates a fresh summary the next time an article is prepared.
 - `SUMMARY_TIMEOUT_MS` limits how long the Worker waits for a generation. The default is 15,000 ms.
 - `TTS_VOICE_JA` and `TTS_VOICE_EN` can override the server's default voices. A Chirp voice selected in the player takes precedence for its language.
 - Use `node scripts/benchmark_summary.js articles.json output-directory` from the repository root with an authenticated `cf` profile and the existing WaveNet service account, or an authenticated `gcloud` session with `GOOGLE_CLOUD_PROJECT` set. The input is a JSON array of Reader document records with a unique lowercase `label`, `title`, `html_content`, and optional `url` and `summary`. The output directory contains the two model summaries and Reader baseline, timing and usage data in `report.json`, and WaveNet MP3s. Keep the input and output outside the repository.
@@ -17,7 +20,7 @@ Performance and costs are estimates for these articles. Workers AI allocates 10,
 
 ## December 3, 2026 benchmark
 
-Both models received the same four Reader articles and the prompt in `src/summary.js`. Each article's versions and baseline used the same WaveNet voice. The final run recorded one generation per model and article. Times include the CLI round trip. Audio durations cover the summary by itself.
+Both models received the same four Reader articles and the original prompt, which aimed for 45–90 seconds. Each article's versions and baseline used the same WaveNet voice. The final run recorded one generation per model and article. Times include the CLI round trip. Audio durations cover the summary by itself.
 
 | Reader article | Model | Input / output tokens | Generation | Audio | Neurons | Equivalent inference cost |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
