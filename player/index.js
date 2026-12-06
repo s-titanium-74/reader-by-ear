@@ -22,6 +22,8 @@ const status = document.querySelector('#status');
 const laterButton = document.querySelector('#later');
 const archiveButton = document.querySelector('#archive');
 const readerLink = document.querySelector('#open-reader');
+const transcript = document.querySelector('#transcript');
+const transcriptContent = document.querySelector('#transcript-content');
 const skipped = document.querySelector('#skipped');
 const skippedArticles = document.querySelector('#skipped-articles');
 const skippedLinks = document.querySelector('#skipped-links');
@@ -337,7 +339,37 @@ function pauseCurrent() {
   updatePlaybackButton();
 }
 
-function showSkippedArticle({ title, readerUrl }) {
+function renderTranscript(container, { title, tracks, body }) {
+  const sections = [];
+  for (const { part, text } of tracks) {
+    if (!text) continue;
+    const last = sections.at(-1);
+    if (last?.part === part) last.texts.push(text);
+    else sections.push({ part, heading: partNames[part], texts: [text] });
+  }
+  if (!sections.some(({ part }) => part === 'title')) {
+    sections.unshift({ heading: 'Title', texts: [title] });
+  }
+  if (body) sections.push({ heading: 'Article body (for reading)', texts: [body] });
+
+  container.replaceChildren();
+  for (const { heading, texts } of sections) {
+    const section = document.createElement('section');
+    const label = document.createElement('h3');
+    label.textContent = heading;
+    section.append(label);
+    for (const text of texts) {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = text;
+      section.append(paragraph);
+    }
+    container.append(section);
+  }
+  container.scrollTop = 0;
+}
+
+function showSkippedArticle(article) {
+  const { title, readerUrl } = article;
   skippedCount += 1;
   skipped.hidden = false;
   skipped.textContent = skippedCount === 1
@@ -351,6 +383,18 @@ function showSkippedArticle({ title, readerUrl }) {
   link.textContent = title;
   link.addEventListener('click', pauseCurrent);
   item.append(link);
+  const details = document.createElement('details');
+  details.className = 'transcript';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Transcript';
+  const content = document.createElement('div');
+  content.className = 'transcript-content';
+  content.tabIndex = 0;
+  content.setAttribute('role', 'region');
+  content.setAttribute('aria-label', title);
+  details.append(summary, content);
+  details.addEventListener('toggle', () => renderTranscript(content, article), { once: true });
+  item.append(details);
   skippedLinks.append(item);
   skippedArticles.hidden = false;
 }
@@ -533,6 +577,8 @@ async function selectEpisode(index, play = false, saved) {
   wantsPlayback = play;
   episode = undefined;
   episodeIndex = index;
+  transcript.hidden = true;
+  transcriptContent.replaceChildren();
 
   let manifest;
   while (index < inbox.length) {
@@ -570,6 +616,8 @@ async function selectEpisode(index, play = false, saved) {
   episode = manifest;
   durations = manifest.tracks.map(() => NaN);
   title.textContent = manifest.title;
+  transcript.hidden = false;
+  renderTranscript(transcriptContent, manifest);
   const sameVersion = saved?.version === manifest.version;
   const restoredTrack = manifest.tracks.findIndex(track =>
     track.part === saved?.part && track.chunk === (sameVersion ? saved.chunk : 0));

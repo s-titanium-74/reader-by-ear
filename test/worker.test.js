@@ -292,14 +292,19 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   const { articles } = await (await invoke('/api/inbox')).json();
   assert.deepEqual(articles.map(item => item.id), ['older', 'newer']);
 
-  const first = await (await invoke('/api/episodes/older')).json();
+  assert.equal((await invoke('/api/episodes/older', otherToken)).status, 403);
+  const episodeResponse = await invoke('/api/episodes/older');
+  assert.equal(episodeResponse.headers.get('Cache-Control'), 'private, no-store');
+  const first = await episodeResponse.json();
   const second = await (await invoke('/api/episodes/newer')).json();
   assert.equal(first.readerUrl, older.url);
   assert.equal(first.summarySource, 'reader');
   assert.deepEqual(first.tracks.map(track => track.part), ['title', 'summary']);
+  assert.equal(first.body, 'English body & entities.');
   assert.equal(second.readerUrl, 'https://read.readwise.io/new/read/newer');
   assert.equal(second.summarySource, 'none');
   assert.deepEqual(second.tracks, []);
+  assert.equal(second.body, first.body);
   assert.equal(googleInputs.length, 0);
   const legacy = 'a'.repeat(64);
   await env.AUDIO.put(`episodes/${legacy}.json`, JSON.stringify({
@@ -321,6 +326,7 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   assert.equal((await invoke(url, ownerToken, { headers: { Range: 'bytes=25-' } })).status, 416);
   assert.equal(googleInputs.length, 2);
   assert.equal(googleInputs[1].input.text, 'A summary.');
+  assert.equal(first.tracks.at(-1).text, googleInputs[1].input.text);
   assert.equal(googleInputs[1].voice.name, 'en-US-Chirp3-HD-Charon');
   assert.deepEqual(googleInputs[1].audioConfig, { audioEncoding: 'MP3' });
   env.TTS_VOICE_EN = 'en-US-Wavenet-F';
@@ -347,6 +353,7 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   const generated = await (await invoke('/api/episodes/older')).json();
   assert.equal(generated.summarySource, 'generated');
   assert.deepEqual(generated.tracks.map(track => track.part), ['title', 'summary']);
+  assert.equal(generated.body, `${'Long English article. '.repeat(12_000)}The end.`);
   assert.equal(inferences.length, 1);
   assert.equal(inferences[0].model, '@cf/openai/gpt-oss-120b');
   assert.match(inferences[0].input.body, /^Long English article\..*\[Part of the article was omitted for length\.\].*The end\.$/s);
@@ -358,7 +365,8 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
     assert.equal((await invoke(track.url, ownerToken, { headers: { Range: 'bytes=0-0' } })).status, 206);
   }
   // The title may reuse previously generated audio; the summary uses the generated prose.
-  assert.deepEqual(googleInputs.slice(beforePrefetch).map(input => input.input.text), ['Old article', 'Generated summary.']);
+  assert.deepEqual(generated.tracks.map(track => track.text), ['Old article', 'Generated summary.']);
+  assert.deepEqual(googleInputs.slice(beforePrefetch).map(input => input.input.text), generated.tracks.map(track => track.text));
 
   env.SUMMARY_MODEL = '@cf/openai/gpt-oss-20b';
   await invoke('/api/episodes/older');

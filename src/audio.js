@@ -11,7 +11,13 @@ export async function prepareEpisode(article, env, preferences) {
   const articleLanguage = detectLanguage(article.body || article.summary || article.title);
   const requestedLanguage = preferences.summaryLanguage === 'auto' ? articleLanguage : preferences.summaryLanguage;
   const summary = await getNarrationSummary(article, requestedLanguage, env);
-  const details = { id: article.id, title: article.title, readerUrl: article.readerUrl, summarySource: summary.source };
+  const details = {
+    id: article.id,
+    title: article.title,
+    body: article.body,
+    readerUrl: article.readerUrl,
+    summarySource: summary.source,
+  };
   if (!summary.text) return { ...details, version: null, tracks: [] };
 
   const summaryLanguage = summary.source === 'reader' ? detectLanguage(summary.text) : requestedLanguage;
@@ -40,9 +46,10 @@ export async function prepareEpisode(article, env, preferences) {
   return {
     ...details,
     version,
-    tracks: tracks.map(({ part, chunk }, index) => ({
+    tracks: tracks.map(({ part, chunk, text }, index) => ({
       part,
       chunk,
+      text,
       url: `/api/audio/${version}/${index}`,
     })),
   };
