@@ -10,14 +10,18 @@ const audio = document.querySelector('#player');
 const speedControl = document.querySelector('#speed-control');
 const speedSelect = document.querySelector('#playback-speed');
 const title = document.querySelector('#episode');
+const metadata = document.querySelector('#episode-metadata');
 const partLabel = document.querySelector('#part');
 const transport = document.querySelector('#episode-transport');
+const playbackControls = document.querySelector('#episode-buttons');
 const timeline = document.querySelector('#episode-timeline');
 const elapsedLabel = document.querySelector('#episode-elapsed');
 const durationLabel = document.querySelector('#episode-duration');
 const timelineRetry = document.querySelector('#retry-timeline');
 const backButton = document.querySelector('#back-15');
 const forwardButton = document.querySelector('#forward-15');
+const previousButton = document.querySelector('#previous-article');
+const nextButton = document.querySelector('#next-article');
 const status = document.querySelector('#status');
 const laterButton = document.querySelector('#later');
 const archiveButton = document.querySelector('#archive');
@@ -28,6 +32,8 @@ const skipped = document.querySelector('#skipped');
 const skippedArticles = document.querySelector('#skipped-articles');
 const skippedLinks = document.querySelector('#skipped-links');
 const playbackButton = document.querySelector('#toggle-playback');
+const playIcon = document.querySelector('#play-icon');
+const pauseIcon = document.querySelector('#pause-icon');
 const retryButton = document.querySelector('#retry');
 const markAudioCut = document.querySelector('#mark-audio-cut');
 const diagnosePlayback = new URL(document.baseURI).searchParams.get('playback-diagnostics') === '1';
@@ -36,11 +42,19 @@ const summaryLanguage = document.querySelector('#summary-language');
 const voiceJa = document.querySelector('#voice-ja');
 const voiceEn = document.querySelector('#voice-en');
 const settingsStatus = document.querySelector('#settings-status');
+const autoplay = document.querySelector('#autoplay');
+const autoArchive = document.querySelector('#auto-archive');
+const queueList = document.querySelector('#queue-articles');
+const queueStatus = document.querySelector('#queue-status');
+const historyDetails = document.querySelector('#listening-history');
+const historyList = document.querySelector('#history-articles');
+const historyStatus = document.querySelector('#history-status');
 const mediaSession = navigator.mediaSession;
 
 let inbox = [];
 let episodeIndex = -1;
 let episode;
+let replay;
 let trackIndex = -1;
 let offsetToSeek = null;
 let partStart = 0;
@@ -60,6 +74,10 @@ let durations = [];
 let durationLoad;
 let scrubbing = false;
 let parkedAtEnd = false;
+let finished = false;
+let playbackUpdates = Promise.resolve();
+let reportedPlayback;
+let historyLoad = 0;
 const manifests = new Map();
 const warmingEpisodes = new Set();
 const warmedTracks = new Map();
@@ -74,6 +92,22 @@ function readSpeed() {
     // Playback settings are usable even when browser storage is blocked.
   }
   return 1;
+}
+
+function initToggle(input, name) {
+  const key = `reader-by-ear:${name}`;
+  try {
+    input.checked = localStorage.getItem(key) === 'true';
+  } catch {
+    input.checked = false;
+  }
+  input.addEventListener('change', () => {
+    try {
+      localStorage.setItem(key, String(input.checked));
+    } catch {
+      // The preference still applies for this session.
+    }
+  });
 }
 
 function changeSpeed() {
@@ -147,7 +181,9 @@ async function requestJson(path, options = {}) {
     if (response.status === 401 || response.status === 403 || response.redirected) {
       throw new Error('Sign in again, then retry.');
     }
-    throw new Error(data?.error || 'The player could not connect. Retry.');
+    const error = new Error(data?.error || 'The player could not connect. Retry.');
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -195,6 +231,7 @@ function clearPosition() {
 }
 
 function savePosition() {
+  if (replay) return;
   const track = episode?.tracks[trackIndex];
   if (!track) return;
   const chunkSeconds = currentOffset();
@@ -248,6 +285,10 @@ function seekEpisode(time) {
 
   parkedAtEnd = target === total;
   if (parkedAtEnd) pauseCurrent();
+  else if (finished) {
+    finished = false;
+    void updatePlaybackContext('paused');
+  }
   const offset = parkedAtEnd ? durations[index] : target - start;
   if (index !== trackIndex) {
     const part = episode.tracks[index].part;
@@ -267,7 +308,79 @@ function skipBy(seconds) {
 }
 
 function updatePlaybackButton() {
-  playbackButton.textContent = wantsPlayback ? 'Pause' : 'Play';
+  playbackButton.setAttribute('aria-label', wantsPlayback ? 'Pause' : 'Play');
+  playIcon.toggleAttribute('hidden', wantsPlayback);
+  pauseIcon.toggleAttribute('hidden', !wantsPlayback);
+}
+
+function updatePlaybackContext(state) {
+  if (state !== 'clear' && !episode) return playbackUpdates;
+  const data = state === 'clear' ? { state } : { id: episode.id, version: episode.version, state };
+  const body = JSON.stringify(data);
+  if (reportedPlayback === body) return playbackUpdates;
+  reportedPlayback = body;
+  playbackUpdates = playbackUpdates.then(async () => {
+    const response = await fetch('/api/playback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status !== 204) throw new Error('Playback context could not be saved.');
+  }).catch(() => {
+    if (reportedPlayback === body) reportedPlayback = undefined;
+  });
+  return playbackUpdates;
+}
+
+function showArticle(item) {
+  title.textContent = item?.title ?? 'Reader Inbox';
+  metadata.textContent = [item?.publishedDate, item?.siteName].filter(Boolean).join(' · ');
+  metadata.hidden = !metadata.textContent;
+}
+
+function articleButton(list, item, select, current = false) {
+  const row = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = current ? `${item.title} (Current)` : item.title;
+  button.disabled = moving;
+  if (current) button.setAttribute('aria-current', 'true');
+  button.addEventListener('click', select);
+  row.append(button);
+  list.append(row);
+}
+
+function queueStart() {
+  return Math.max(0, episodeIndex);
+}
+
+function renderQueue() {
+  queueList.replaceChildren();
+  if (replay) articleButton(queueList, replay, () => {}, true);
+  for (const [index, item] of inbox.entries()) {
+    if (index < queueStart()) continue;
+    const current = !replay && index === episodeIndex;
+    articleButton(queueList, item, () => jumpToEpisode(index), current);
+  }
+  queueStatus.hidden = Boolean(replay) || queueStart() < inbox.length;
+}
+
+async function loadHistory(message = '') {
+  const requested = ++historyLoad;
+  historyStatus.textContent = message || 'Loading listening history…';
+  try {
+    const { articles } = await requestJson('/api/history');
+    if (requested !== historyLoad) return;
+    historyList.replaceChildren();
+    for (const item of articles) {
+      articleButton(historyList, item, () => void replayEpisode(item));
+    }
+    historyStatus.textContent = message || (articles.length ? '' : 'No finished articles with cached audio.');
+  } catch (error) {
+    if (requested === historyLoad) historyStatus.textContent = message || error.message;
+  }
 }
 
 function showStatus(message, action) {
@@ -286,7 +399,12 @@ function setMediaAction(action, handler) {
 
 function updateActions(item = episode) {
   const track = episode?.tracks[trackIndex];
-  const canMove = Boolean(item) && !moving;
+  const canMove = Boolean(item) && !moving && !replay;
+  const canGoPrevious = !moving && episodeIndex > 0;
+  const canGoNext = !moving && (replay ? queueStart() : episodeIndex + 1) < inbox.length;
+  previousButton.disabled = !canGoPrevious;
+  nextButton.disabled = !canGoNext;
+  playbackControls.hidden = !track && !canGoPrevious && !canGoNext;
   laterButton.disabled = !canMove;
   archiveButton.disabled = !canMove;
   playbackButton.disabled = moving || !track;
@@ -296,7 +414,8 @@ function updateActions(item = episode) {
   if (readerUrl) readerLink.href = readerUrl;
   else readerLink.removeAttribute('href');
   showPosition();
-  setMediaAction('nexttrack', canMove ? archiveCurrent : null);
+  setMediaAction('previoustrack', canGoPrevious ? previousEpisode : null);
+  setMediaAction('nexttrack', canGoNext ? nextEpisode : null);
 }
 
 function playCurrent() {
@@ -304,6 +423,7 @@ function playCurrent() {
   wantsPlayback = true;
   updatePlaybackButton();
   if (parkedAtEnd) {
+    finished = false;
     parkedAtEnd = false;
     void selectTrack(0);
     return;
@@ -327,6 +447,7 @@ function playCurrent() {
     }
     wantsPlayback = false;
     updatePlaybackButton();
+    if (!finished) void updatePlaybackContext('paused');
     showStatus('Playback could not start. Press Play to continue.');
   });
 }
@@ -337,6 +458,7 @@ function pauseCurrent() {
   audio.pause();
   savePosition();
   updatePlaybackButton();
+  if (!finished && trackIndex >= 0) void updatePlaybackContext('paused');
 }
 
 function renderTranscript(container, { title, tracks, body }) {
@@ -571,27 +693,53 @@ async function selectTrack(index, start = 0, offset = 0, { waitForBuffer = true 
   if (wantsPlayback) playCurrent();
 }
 
-async function selectEpisode(index, play = false, saved) {
+function beginEpisode(play) {
   const selected = ++selection;
   stopTrack();
   wantsPlayback = play;
+  finished = false;
   episode = undefined;
-  episodeIndex = index;
   transcript.hidden = true;
   transcriptContent.replaceChildren();
+  return selected;
+}
+
+async function startEpisode(manifest, saved) {
+  episode = manifest;
+  durations = manifest.tracks.map(() => NaN);
+  showArticle(manifest);
+  transcript.hidden = false;
+  renderTranscript(transcriptContent, manifest);
+  void updatePlaybackContext('paused');
+  const sameVersion = saved?.version === manifest.version;
+  const restoredTrack = manifest.tracks.findIndex(track =>
+    track.part === saved?.part && track.chunk === (sameVersion ? saved.chunk : 0));
+  if (sameVersion && restoredTrack >= 0) {
+    await selectTrack(restoredTrack, saved.seconds - saved.chunkSeconds, saved.chunkSeconds);
+  } else {
+    await selectTrack(Math.max(0, restoredTrack));
+  }
+}
+
+async function selectEpisode(index, play = false, saved, direction = 1) {
+  const selected = beginEpisode(play);
+  replay = undefined;
 
   let manifest;
   while (index < inbox.length) {
     const item = inbox[index];
-    title.textContent = item.title;
+    episodeIndex = index;
+    showArticle(item);
     updateActions();
+    renderQueue();
     showStatus('Preparing summary…');
     try {
       manifest = await getEpisode(item.id);
     } catch (error) {
       if (selected === selection) {
         updateActions(item);
-        showStatus(error.message, () => selectEpisode(index, play, saved));
+        void updatePlaybackContext('clear');
+        showStatus(error.message, () => selectEpisode(index, play, saved, direction));
       }
       return;
     }
@@ -603,37 +751,76 @@ async function selectEpisode(index, play = false, saved) {
     clearPosition();
     saved = undefined;
     showSkippedArticle(manifest);
+    if (direction < 0 && index > 0) index -= 1;
   }
 
   if (index === inbox.length) {
+    episodeIndex = index;
     discardBufferedTrack();
-    title.textContent = 'Reader Inbox';
+    wantsPlayback = false;
+    updatePlaybackButton();
+    showArticle();
     updateActions();
+    renderQueue();
+    void updatePlaybackContext('clear');
     showStatus('You reached the end of this playback queue.');
     return;
   }
 
-  episode = manifest;
-  durations = manifest.tracks.map(() => NaN);
-  title.textContent = manifest.title;
-  transcript.hidden = false;
-  renderTranscript(transcriptContent, manifest);
-  const sameVersion = saved?.version === manifest.version;
-  const restoredTrack = manifest.tracks.findIndex(track =>
-    track.part === saved?.part && track.chunk === (sameVersion ? saved.chunk : 0));
-  if (sameVersion && restoredTrack >= 0) {
-    await selectTrack(restoredTrack, saved.seconds - saved.chunkSeconds, saved.chunkSeconds);
-  } else {
-    await selectTrack(Math.max(0, restoredTrack));
+  await startEpisode(manifest, saved);
+}
+
+function jumpToEpisode(index, direction) {
+  if (moving || !inbox[index] || (!replay && index === episodeIndex)) return;
+  void selectEpisode(index, wantsPlayback || !audio.paused, undefined, direction);
+}
+
+function previousEpisode() {
+  jumpToEpisode(episodeIndex - 1, -1);
+}
+
+function nextEpisode() {
+  jumpToEpisode(replay ? queueStart() : episodeIndex + 1);
+}
+
+async function expireReplay() {
+  void loadHistory('The cached audio for this article has expired.');
+  const index = queueStart();
+  const saved = readPosition();
+  await selectEpisode(index, false, inbox[index]?.id === saved?.article ? saved : undefined);
+}
+
+async function replayEpisode(item) {
+  if (moving) return;
+  const selected = beginEpisode(true);
+  discardBufferedTrack();
+  replay = item;
+  showArticle(item);
+  updateActions();
+  renderQueue();
+  showStatus('Loading cached audio…');
+  try {
+    const manifest = await requestJson(`/api/history/${encodeURIComponent(item.id)}`);
+    if (selected === selection) await startEpisode(manifest);
+  } catch (error) {
+    if (selected !== selection) return;
+    wantsPlayback = false;
+    if (error.status === 404) {
+      await expireReplay();
+    } else {
+      void updatePlaybackContext('clear');
+      showStatus(error.message, () => void replayEpisode(item));
+    }
   }
 }
 
 async function moveCurrent(location, play = wantsPlayback || !audio.paused) {
   const item = inbox[episodeIndex];
-  if (moving || archiveButton.disabled || !item) return;
+  if (replay || moving || archiveButton.disabled || !item) return;
   moving = true;
   pauseCurrent();
   updateActions();
+  renderQueue();
   showStatus(location === 'later' ? 'Moving to Later…' : 'Archiving…');
   try {
     const moved = await requestJson(`/api/episodes/${encodeURIComponent(item.id)}`, {
@@ -645,6 +832,7 @@ async function moveCurrent(location, play = wantsPlayback || !audio.paused) {
   } catch (error) {
     moving = false;
     updateActions(item);
+    renderQueue();
     showStatus(error.message, () => moveCurrent(location, play));
     return;
   }
@@ -667,7 +855,7 @@ async function warmEpisode(item) {
   try {
     const manifest = await getEpisode(item.id);
     for (const track of manifest.tracks) {
-      if (preferences !== selectedPreferences || inbox.indexOf(item) <= episodeIndex) break;
+      if (replay || preferences !== selectedPreferences || inbox.indexOf(item) <= episodeIndex) break;
       await warmTrack(track);
     }
   } catch {
@@ -682,7 +870,7 @@ function prefetchSuccessors() {
   if (!tracks || trackIndex < 0) return;
   const nextTrack = tracks[trackIndex + 1];
   if (nextTrack) bufferTrack(nextTrack);
-  const nextItem = inbox[episodeIndex + 1];
+  const nextItem = replay ? undefined : inbox[episodeIndex + 1];
   if (!nextTrack && nextItem) {
     const selected = selection;
     const selectedPreferences = preferences;
@@ -757,7 +945,9 @@ audio.addEventListener('playing', () => {
     return;
   }
   wantsPlayback = true;
+  finished = false;
   updatePlaybackButton();
+  void updatePlaybackContext('playing');
   if (diagnosePlayback) {
     if (playingSource === sourceUrl && waitingSince !== null) {
       reportPlayback('resumed', Math.min(300_000, Math.round(performance.now() - waitingSince)));
@@ -785,6 +975,7 @@ audio.addEventListener('pause', () => {
   if (!audio.ended && offsetToSeek === null && !resumeWhenVisible) {
     wantsPlayback = false;
     savePosition();
+    if (!finished) void updatePlaybackContext('paused');
   }
   updatePlaybackButton();
   if (mediaSession) mediaSession.playbackState = 'paused';
@@ -796,6 +987,16 @@ audio.addEventListener('error', () => {
     void selectTrack(trackIndex, partStart, offset);
     return;
   }
+  if (replay) {
+    const item = replay;
+    const selected = selection;
+    pauseCurrent();
+    showStatus('Cached audio could not load. Retry to check availability.', () => void replayEpisode(item));
+    void requestJson(`/api/history/${encodeURIComponent(item.id)}`).catch(error => {
+      if (selected === selection && error.status === 404) void expireReplay();
+    });
+    return;
+  }
   showStatus('Audio could not load. Retry, or refresh to sign in again.', () => {
     void selectTrack(trackIndex, partStart, offset);
   });
@@ -804,12 +1005,21 @@ audio.addEventListener('ended', () => {
   if (moving || parkedAtEnd || !wantsPlayback || !isCurrentTrack() || !audio.ended) return;
   const current = episode.tracks[trackIndex];
   const next = episode.tracks[trackIndex + 1];
-  wantsPlayback = true;
   if (next) {
     const start = next.part === current.part ? partStart + audio.currentTime : 0;
     void selectTrack(trackIndex + 1, start);
-  } else if (current.part === 'summary') {
-    void moveCurrent('archive', true);
+  } else {
+    finished = true;
+    parkedAtEnd = true;
+    pauseCurrent();
+    showPosition();
+    void updatePlaybackContext('finished').then(() => {
+      if (historyDetails.open) void loadHistory();
+    });
+    if (!replay && autoArchive.checked) void moveCurrent('archive', autoplay.checked);
+    else if (!replay && autoplay.checked && inbox[episodeIndex + 1]) {
+      void selectEpisode(episodeIndex + 1, true);
+    }
   }
 });
 
@@ -823,6 +1033,11 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', savePosition);
 laterButton.addEventListener('click', () => void moveCurrent('later'));
 archiveButton.addEventListener('click', archiveCurrent);
+previousButton.addEventListener('click', previousEpisode);
+nextButton.addEventListener('click', nextEpisode);
+historyDetails.addEventListener('toggle', () => {
+  if (historyDetails.open) void loadHistory();
+});
 readerLink.addEventListener('click', pauseCurrent);
 playbackButton.addEventListener('click', () => wantsPlayback ? pauseCurrent() : playCurrent());
 backButton.addEventListener('click', () => skipBy(-15));
@@ -847,6 +1062,8 @@ settingsForm.addEventListener('submit', saveSettings);
 speedSelect.value = String(speed);
 speedSelect.addEventListener('change', changeSpeed);
 initSettings();
+initToggle(autoplay, 'autoplay');
+initToggle(autoArchive, 'auto-archive');
 setMediaAction('play', playCurrent);
 setMediaAction('pause', pauseCurrent);
 setMediaAction('stop', pauseCurrent);
@@ -856,11 +1073,21 @@ async function loadInbox() {
   try {
     ({ articles: inbox } = await requestJson('/api/inbox'));
   } catch (error) {
-    showStatus(error.message, loadInbox);
+    if (!replay) showStatus(error.message, loadInbox);
+    return;
+  }
+  if (replay) {
+    episodeIndex = 0;
+    updateActions();
+    renderQueue();
     return;
   }
   if (!inbox.length) {
+    episodeIndex = 0;
+    updateActions();
+    renderQueue();
     clearPosition();
+    void updatePlaybackContext('clear');
     showStatus('Your Reader Inbox is empty.');
     return;
   }

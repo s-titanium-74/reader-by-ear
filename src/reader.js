@@ -119,6 +119,21 @@ export function readerBody(html) {
   }).trim();
 }
 
+function publishedDateFor(value) {
+  if (typeof value !== 'string') return null;
+  const input = value.trim();
+  const date = /^\d{4}-\d{2}-\d{2}(?=$|T)/.exec(input)?.[0];
+  if (!date || !Number.isFinite(Date.parse(input))) return null;
+  return new Date(date).toISOString().slice(0, 10) === date ? date : null;
+}
+
+function siteNameFor(document) {
+  const name = typeof document.site_name === 'string' ? document.site_name.trim() : '';
+  if (name) return name;
+  const source = URL.parse(document.source_url ?? '');
+  return source && ['https:', 'http:'].includes(source.protocol) ? source.hostname : null;
+}
+
 export async function getArticle(token, id) {
   const document = await getDocument(token, id, { withHtmlContent: 'true' });
   if (document?.location !== 'new') {
@@ -129,5 +144,13 @@ export async function getArticle(token, id) {
   const readerUrl = url?.origin === 'https://read.readwise.io' && !url.username && !url.password
     ? url.href
     : `https://read.readwise.io/new/read/${encodeURIComponent(id)}`;
-  return { id, title: titleFor(document), summary: document.summary?.trim() || '', body, readerUrl };
+  return {
+    id,
+    title: titleFor(document),
+    summary: document.summary?.trim() || '',
+    body,
+    readerUrl,
+    publishedDate: publishedDateFor(document.published_date),
+    siteName: siteNameFor(document),
+  };
 }

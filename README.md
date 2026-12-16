@@ -2,9 +2,11 @@
 
 Triage your Readwise Reader Inbox by ear.
 
-reader-by-ear is a personal web player that reads an article's title and spoken summary from your Readwise Reader Inbox. It archives the article when the summary finishes. While you listen, you can send the article to **Later**, archive it manually, or pause and **Open in Reader**.
+reader-by-ear is a personal web player that reads an article's title and spoken summary from your Readwise Reader Inbox. Use Previous and Next to move through the Inbox without changing an article's Reader location. **Later** and **Archive** move articles in Reader. **Autoplay next article** and **Auto-archive finished articles** are independent settings and both start off.
 
-See the [summary benchmark and playback checks](docs/SUMMARIES.md) and the [setup guide](docs/PHASE-2.md).
+The player shows the publication date and source when available. Open the playback queue to see what's next or pick any upcoming article. Listening history lets you replay finished articles while their audio is still cached, even after they leave the Inbox.
+
+See the [summary benchmark and playback checks](docs/SUMMARIES.md), [setup guide](docs/PHASE-2.md), and [MCP connection guide](docs/MCP.md).
 
 The [Phase 0 test guide](docs/PHASE-0.md) covers playback on Android with the screen locked.
 

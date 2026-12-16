@@ -1,6 +1,6 @@
 # Reader Inbox player
 
-The Worker serves the player, reads the Inbox, and streams WaveNet MP3 from private R2. The web player remembers its last position in the same browser. The existing static Phase 0 fixture is still in `dist/`.
+The Worker serves the player, reads the Inbox, and streams MP3 from private R2. The web player remembers its last position in the same browser. The existing static Phase 0 fixture is still in `dist/`.
 
 ## Set up the Worker
 
@@ -30,7 +30,12 @@ The audio cache cleanup runs daily at 18:00 UTC. Retention starts at the first s
 - On Android Chrome and Firefox, start with the oldest Inbox article. Lock the screen before a part ends and listen through the change to the next article. Record the browser and OS versions. Test one article with a summary and one without. If the live Inbox has no blank summaries, use a fixture for that case.
 - Pause inside the second or later chunk of a long body, note the time, and confirm it resumes within one second. Repeat after stopping playback from the system media controls and after closing and reopening the tab. Confirm the article stays in the Inbox.
 - With an article that has a summary, use **Jump to full text** from the title or summary. Confirm the same article starts the body and stays in the Inbox. With a blank summary, confirm the button is disabled.
-- Use **Later** and **Skip and archive** on articles you intend to move. Confirm each appears in the corresponding Reader location and playback continues with the next article. Let an article finish with the screen locked and confirm it moves to Archive and the next article starts.
+- Try Previous, Next, and a title in the playback queue both while playing and while paused. Confirm each action moves to the chosen article, preserves the playback state, and leaves the previous article in the Inbox. Repeat Previous and Next with the system media controls.
+- Use **Later** and **Archive** on articles you intend to move. Confirm each appears in the corresponding Reader location, leaves the queue, and selects the next article with the same playback state.
+- Test all four combinations of **Autoplay next article** and **Auto-archive finished articles**. Both default to off and keep their own setting after reload. When an article finishes, each setting controls only its named action. Playback stops if the queue has no next article.
+- Reload and replay a finished article from listening history after it leaves the Inbox. Confirm Reader keeps its current location. Confirm expired audio disappears from history after cleanup and after attempting to replay an expired entry from an already open list.
+- Open an article with a publication date and source, then switch to one with missing metadata. Confirm the line above the title updates or clears. An article with only one available field shows that field without a separator.
+- Verify that the same owner can connect to [MCP](MCP.md) and retrieve current and recently finished articles. Once cache cleanup removes audio, verify that its article ID is unavailable for both narration and original text.
 - While playing an article, interrupt the connection and try **Later**. Confirm the player shows an error and keeps the same article and position. Reconnect, press **Retry**, and confirm it moves the article and advances.
 - Play the same article twice and confirm the audio is reused. After changing the voice, reload the player and confirm it uses a fresh URL and generates audio for the new voice.
 

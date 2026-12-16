@@ -1,4 +1,5 @@
 import { trackKey } from './audio.js';
+import { deletePlaybackRecords } from './playback.js';
 import { getInbox, isInInbox } from './reader.js';
 
 const dayMs = 86_400_000;
@@ -57,7 +58,7 @@ async function inventory(bucket, inbox) {
   }
 
   function filesFor(id) {
-    if (!byArticle.has(id)) byArticle.set(id, { manifests: [], audio: [] });
+    if (!byArticle.has(id)) byArticle.set(id, { manifests: [], audio: [], originals: [] });
     return byArticle.get(id);
   }
 
@@ -108,6 +109,10 @@ async function inventory(bucket, inbox) {
   for (const [key, id] of ownersByAudio) {
     if (!protectedAudio.has(key)) filesFor(id).audio.push(key);
   }
+  for await (const entry of objects(bucket, 'episode-originals/')) {
+    const id = ownerOf(entry);
+    if (id) filesFor(id).originals.push(entry.key);
+  }
   if (unlinked.manifests || unlinked.audio) console.info('Unlinked audio cache retained', unlinked);
   return { byArticle, clocks };
 }
@@ -133,6 +138,7 @@ export async function expireAudio(env, now = Date.now()) {
     const files = byArticle.get(id);
     try {
       if (inbox.has(id) || !files) {
+        if (!files && since !== undefined) await deletePlaybackRecords(bucket, id);
         if (since !== undefined) await bucket.delete(clock);
         continue;
       }
@@ -148,7 +154,9 @@ export async function expireAudio(env, now = Date.now()) {
       if (!await isInInbox(env.READWISE_TOKEN, id)) {
         // Keep manifests until every MP3 deletion succeeds so legacy links survive a retry.
         await deleteFiles(bucket, files.audio);
+        await deleteFiles(bucket, files.originals);
         await deleteFiles(bucket, files.manifests);
+        await deletePlaybackRecords(bucket, id);
       }
       await bucket.delete(clock);
     } catch (error) {
