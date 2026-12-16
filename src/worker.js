@@ -1,6 +1,8 @@
 import { createRemoteJWKSet, jwksCache, jwtVerify } from 'jose';
 import { prepareEpisode, serveAudio } from './audio.js';
 import { expireAudio } from './audio-retention.js';
+import { handleMcp } from './mcp.js';
+import { historyManifest, listHistory, recordPlayback } from './playback.js';
 import { playbackPreferences } from './preferences.js';
 import { getArticle, getInbox, moveArticle, RequestError } from './reader.js';
 
@@ -61,8 +63,24 @@ export default {
     if (!await isOwner(request, env)) return errorResponse(403, 'Owner sign-in required.');
 
     const { pathname, searchParams } = new URL(request.url);
-    if (!pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    if (pathname !== '/mcp' && !pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
+      if (pathname === '/mcp') return await handleMcp(request, env);
+      if (request.method === 'POST' && pathname === '/api/playback') {
+        const origin = request.headers.get('Origin');
+        if (origin && origin !== new URL(request.url).origin) {
+          return errorResponse(403, 'Playback requires a same-origin request.');
+        }
+        await recordPlayback(env, await request.json().catch(() => null));
+        return new Response(null, { status: 204, headers: privateHeaders });
+      }
+      if (request.method === 'GET' && pathname === '/api/history') {
+        return Response.json({ articles: await listHistory(env) }, { headers: privateHeaders });
+      }
+      const history = /^\/api\/history\/([a-zA-Z0-9_-]+)$/.exec(pathname);
+      if (history && request.method === 'GET') {
+        return Response.json(await historyManifest(env, history[1]), { headers: privateHeaders });
+      }
       if (request.method === 'POST' && pathname === '/api/playback-diagnostics') {
         return await recordPlaybackDiagnostic(request);
       }
@@ -89,9 +107,9 @@ export default {
         await moveArticle(env.READWISE_TOKEN, episode[1], location);
         return Response.json({ location }, { headers: privateHeaders });
       }
-      const audio = /^\/api\/audio\/([0-9a-f]{64})\/(\d+)$/.exec(pathname);
+      const audio = /^\/api\/(audio|cached-audio)\/([0-9a-f]{64})\/(\d+)$/.exec(pathname);
       if (audio && ['GET', 'HEAD'].includes(request.method)) {
-        return await serveAudio(request, env, audio[1], Number(audio[2]));
+        return await serveAudio(request, env, audio[2], Number(audio[3]), audio[1] === 'cached-audio');
       }
       return errorResponse(404, 'This endpoint does not exist.');
     } catch (error) {

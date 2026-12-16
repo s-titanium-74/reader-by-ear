@@ -11,6 +11,7 @@
   <main>
     <h1>reader-by-ear</h1>
     <section aria-labelledby="episode">
+      <p id="episode-metadata" hidden></p>
       <h2 id="episode">Reader Inbox</h2>
       <p id="part" hidden></p>
       <audio id="player" preload="auto" hidden></audio>
@@ -22,11 +23,30 @@
           <span id="episode-duration">—</span>
         </div>
         <button id="retry-timeline" type="button" hidden>Retry loading timeline</button>
-        <div class="episode-buttons">
-          <button id="back-15" type="button" disabled>Back 15 seconds</button>
-          <button id="toggle-playback" type="button" disabled>Play</button>
-          <button id="forward-15" type="button" disabled>Forward 15 seconds</button>
-        </div>
+      </div>
+      <div id="episode-buttons" class="episode-buttons" hidden>
+        <button id="previous-article" type="button" aria-label="Previous article" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 5h2v14H6z M19 5v14l-9-7z"/></svg>
+        </button>
+        <button id="back-15" type="button" aria-label="Back 15 seconds" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path class="seek-arrow" d="M7 3 3 7l4 4M3 7h10a8 8 0 1 1-7.7 10"/>
+            <text x="13" y="18" text-anchor="middle">15</text>
+          </svg>
+        </button>
+        <button id="toggle-playback" type="button" aria-label="Play" disabled>
+          <svg id="play-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          <svg id="pause-icon" aria-hidden="true" viewBox="0 0 24 24" hidden><path d="M7 5h3.5v14H7z M13.5 5H17v14h-3.5z"/></svg>
+        </button>
+        <button id="forward-15" type="button" aria-label="Forward 15 seconds" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path class="seek-arrow" d="m17 3 4 4-4 4m4-4H11a8 8 0 1 0 7.7 10"/>
+            <text x="11" y="18" text-anchor="middle">15</text>
+          </svg>
+        </button>
+        <button id="next-article" type="button" aria-label="Next article" disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M18 5h-2v14h2z M5 5v14l9-7z"/></svg>
+        </button>
       </div>
       <div id="speed-control" hidden>
         <label for="playback-speed">Playback speed</label>
@@ -41,9 +61,13 @@
       <button id="mark-audio-cut" type="button" hidden disabled>Mark audio cut</button>
       <div class="actions">
         <button id="later" type="button" disabled>Later</button>
-        <button id="archive" type="button" disabled>Skip and archive</button>
+        <button id="archive" type="button" disabled>Archive</button>
         <a id="open-reader" target="_blank" rel="noopener noreferrer" hidden>Open in Reader</a>
         <button id="retry" type="button" hidden>Retry</button>
+      </div>
+      <div class="playback-toggles">
+        <label><input id="autoplay" type="checkbox"><span>Autoplay next article</span></label>
+        <label><input id="auto-archive" type="checkbox"><span>Auto-archive finished articles</span></label>
       </div>
       <p id="status" role="status">Loading Inbox…</p>
       <details id="transcript" class="transcript" hidden>
@@ -55,6 +79,16 @@
       <details id="skipped-articles" hidden>
         <summary>Articles skipped without a summary</summary>
         <ul id="skipped-links"></ul>
+      </details>
+      <details id="playback-queue">
+        <summary>Playback queue</summary>
+        <p id="queue-status" hidden>No upcoming Inbox articles.</p>
+        <ol id="queue-articles" class="article-list"></ol>
+      </details>
+      <details id="listening-history">
+        <summary>Listening history</summary>
+        <p id="history-status" role="status"></p>
+        <ol id="history-articles" class="article-list"></ol>
       </details>
       <details class="playback-settings">
         <summary>Playback settings</summary>

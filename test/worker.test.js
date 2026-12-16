@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { exportJWK, exportPKCS8, generateKeyPair, SignJWT } from 'jose';
 import { prepareEpisode, trackKey } from '../src/audio.js';
 import { hash } from '../src/hash.js';
+import { articleDetails, currentArticle, historyManifest, listHistory, recordPlayback } from '../src/playback.js';
 import { playbackPreferences } from '../src/preferences.js';
 import { getNarrationSummary } from '../src/summary.js';
 import { createSynthesizer, detectLanguage, splitText, voiceSettings } from '../src/tts.js';
@@ -196,6 +197,8 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
     id: 'older',
     url: 'https://read.readwise.io/read/older',
     title: 'Old article',
+    site_name: '  The Paper  ',
+    published_date: '2026-12-01T23:30:00-05:00',
     location: 'new',
     summary: 'A summary.',
     html_content: '<article><p>English body &amp; entities.</p></article>',
@@ -206,6 +209,9 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
     id: 'newer',
     url: 'https://publisher.example.test/newer',
     title: 'New article',
+    site_name: ' ',
+    source_url: 'https://publisher.example.test/newer',
+    published_date: '2026-02-30',
     summary: '  \n ',
     last_moved_at: '2026-12-02T00:00:00Z',
   };
@@ -298,10 +304,14 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   const first = await episodeResponse.json();
   const second = await (await invoke('/api/episodes/newer')).json();
   assert.equal(first.readerUrl, older.url);
+  assert.equal(first.publishedDate, '2026-12-01');
+  assert.equal(first.siteName, 'The Paper');
   assert.equal(first.summarySource, 'reader');
   assert.deepEqual(first.tracks.map(track => track.part), ['title', 'summary']);
   assert.equal(first.body, 'English body & entities.');
   assert.equal(second.readerUrl, 'https://read.readwise.io/new/read/newer');
+  assert.equal(second.publishedDate, null);
+  assert.equal(second.siteName, 'publisher.example.test');
   assert.equal(second.summarySource, 'none');
   assert.deepEqual(second.tracks, []);
   assert.equal(second.body, first.body);
@@ -329,8 +339,50 @@ test('owner-only Inbox, lazy synthesis, retries, cache reuse and byte ranges', a
   assert.equal(first.tracks.at(-1).text, googleInputs[1].input.text);
   assert.equal(googleInputs[1].voice.name, 'en-US-Chirp3-HD-Charon');
   assert.deepEqual(googleInputs[1].audioConfig, { audioEncoding: 'MP3' });
+
+  const state = (id, version, state) => invoke('/api/playback', ownerToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, version, state }),
+  });
+  assert.equal((await invoke('/api/history', otherToken)).status, 403);
+  assert.equal((await state('older', first.version, 'invalid')).status, 400);
+  assert.equal((await state('newer', first.version, 'paused')).status, 404);
+  assert.equal((await state('older', first.version, 'paused')).status, 204);
+  assert.equal(await currentArticle(env), null);
+  assert.equal((await state('older', first.version, 'finished')).status, 204);
+  assert.deepEqual(await (await invoke('/api/history')).json(), { articles: [] });
+  assert.equal((await invoke('/api/history/older')).status, 404);
+  assert.equal((await invoke(first.tracks[0].url)).status, 200);
+  assert.deepEqual(await currentArticle(env), {
+    id: 'older', title: first.title, readerUrl: first.readerUrl, state: 'finished',
+  });
+  older.location = 'archive';
+  const { articles: history } = await (await invoke('/api/history')).json();
+  assert.deepEqual(history.map(({ id, title, readerUrl }) => ({ id, title, readerUrl })), [
+    { id: 'older', title: first.title, readerUrl: first.readerUrl },
+  ]);
+  assert.ok(Number.isFinite(Date.parse(history[0].completedAt)));
+  const replay = await (await invoke('/api/history/older')).json();
+  assert.equal(replay.publishedDate, first.publishedDate);
+  assert.equal(replay.siteName, first.siteName);
+  assert.equal(replay.body, first.body);
+  const beforeReplay = googleInputs.length;
+  assert.equal((await invoke(replay.tracks[0].url)).status, 200);
+  const source = await (await env.AUDIO.get(`episodes/${first.version}.json`)).json();
+  await env.AUDIO.delete(`audio/${source.tracks[0].key}.mp3`);
+  assert.equal((await invoke(replay.tracks[0].url)).status, 404);
+  assert.equal(googleInputs.length, beforeReplay);
+  assert.equal((await invoke('/api/history/older')).status, 404);
+  assert.deepEqual(await (await invoke('/api/history')).json(), { articles: [] });
+  assert.equal(await articleDetails(env, 'older', 'original'), null);
+  older.location = 'new';
+  assert.equal((await state(undefined, undefined, 'clear')).status, 204);
+
+  older.published_date = '2026-12-02';
   env.TTS_VOICE_EN = 'en-US-Wavenet-F';
   const changed = await (await invoke('/api/episodes/older')).json();
+  assert.equal(changed.publishedDate, '2026-12-02');
   assert.notEqual(changed.tracks.at(-1).url, url);
   assert.equal((await invoke(changed.tracks.at(-1).url)).status, 200);
   assert.equal(googleInputs.at(-1).voice.name, 'en-US-Wavenet-F');
@@ -591,4 +643,108 @@ test('scheduled retention confirms Reader membership, backfills legacy files and
   location.set(article.id, 'new');
   assert.equal((await prepare()).version, first.version);
   assert.ok(await AUDIO.head(manifestKey));
+});
+
+test('history and current episode share availability, retained originals, and cleanup', async t => {
+  const AUDIO = mockBucket();
+  const env = { AUDIO, READWISE_TOKEN: 'reader', AUDIO_RETENTION_DAYS: '1' };
+  const documents = new Map();
+  t.mock.method(globalThis, 'fetch', async input => {
+    const params = new URL(input).searchParams;
+    const id = params.get('id');
+    const results = id ? [documents.get(id)].filter(Boolean) : [];
+    return Response.json({ results });
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-16T00:00:00Z') });
+
+  async function complete(id) {
+    const article = {
+      id,
+      title: `Title ${id}`,
+      body: `Original ${id}`,
+      summary: `Summary ${id}`,
+      readerUrl: `https://read.readwise.io/read/${id}`,
+    };
+    const prepared = await prepareEpisode(article, env, playbackPreferences());
+    const manifestKey = `episodes/${prepared.version}.json`;
+    const { tracks, originalKey } = await (await AUDIO.get(manifestKey)).json();
+    for (const { key } of tracks) {
+      await AUDIO.put(`audio/${key}.mp3`, 'MP3', { customMetadata: { articleId: id } });
+    }
+    await recordPlayback(env, { id, version: prepared.version, state: 'paused' });
+    assert.equal((await currentArticle(env)).state, 'paused');
+    await recordPlayback(env, { id, version: prepared.version, state: 'finished' });
+    documents.set(id, { id, location: 'archive' });
+    return { article, prepared, originalKey };
+  }
+
+  const older = await complete('older');
+  t.mock.timers.tick(1_000);
+  const latest = await complete('latest');
+  assert.deepEqual((await listHistory(env)).map(({ id }) => id), ['latest', 'older']);
+  assert.deepEqual((await listHistory(env, 1)).map(({ id }) => id), ['latest']);
+  assert.equal((await historyManifest(env, 'older')).body, older.article.body);
+  assert.equal((await articleDetails(env, 'latest', 'narration')).text, 'Title latest\n\nSummary latest');
+  assert.equal((await articleDetails(env, 'latest', 'original')).text, latest.article.body);
+  assert.equal(await articleDetails(env, 'unavailable', 'original'), null);
+
+  const refreshed = await prepareEpisode({ ...latest.article, body: 'Revised article', siteName: 'The Paper' },
+    env, playbackPreferences());
+  assert.equal(refreshed.version, latest.prepared.version);
+  assert.equal((await historyManifest(env, 'latest')).siteName, 'The Paper');
+  assert.equal((await articleDetails(env, 'latest', 'original')).text, 'Revised article');
+
+  const now = Date.now();
+  await worker.scheduled({ scheduledTime: now }, env);
+  assert.equal((await listHistory(env)).length, 2);
+  await worker.scheduled({ scheduledTime: now + 86_400_000 }, env);
+  assert.equal(await currentArticle(env), null);
+  assert.deepEqual(await listHistory(env), []);
+  await assert.rejects(historyManifest(env, 'latest'), { status: 404 });
+  assert.equal(await articleDetails(env, 'latest', 'narration'), null);
+  assert.equal(await articleDetails(env, 'latest', 'original'), null);
+  assert.equal(await AUDIO.head('playback/history/latest'), null);
+  assert.equal(await (await AUDIO.get('playback/current')).json(), null);
+  assert.equal(await AUDIO.head(older.originalKey), null);
+  assert.equal((await AUDIO.list({ prefix: 'episode-originals/' })).objects.length, 0);
+});
+
+test('playback writes retry only R2 throttling and stop after one retry', async t => {
+  const AUDIO = mockBucket();
+  const env = { AUDIO };
+  const { version } = await prepareEpisode({
+    id: 'article', title: 'Example', summary: 'Example narration.',
+  }, env, playbackPreferences());
+  const playback = state => recordPlayback(env, { id: 'article', version, state });
+  const throttle = new Error('put: Rate limit exceeded. (10058)');
+  const denied = new Error('put: Access denied. (10003)');
+  const timers = t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    assert.ok(delay >= 1_000);
+    queueMicrotask(callback);
+  });
+  const put = AUDIO.put.bind(AUDIO);
+  let failures = [];
+  const writes = t.mock.method(AUDIO, 'put', async (...args) => {
+    const failure = failures.shift();
+    if (failure) throw failure;
+    return put(...args);
+  });
+
+  await playback('playing');
+  assert.equal(timers.mock.callCount(), 0);
+
+  failures = [throttle];
+  await playback('paused');
+  assert.equal(timers.mock.callCount(), 1);
+  assert.deepEqual(writes.mock.calls[1].arguments, writes.mock.calls[2].arguments);
+  assert.equal((await (await AUDIO.get('playback/current')).json()).state, 'paused');
+
+  failures = [denied];
+  await assert.rejects(playback('playing'), denied);
+  assert.equal(timers.mock.callCount(), 1);
+
+  failures = [throttle, throttle];
+  await assert.rejects(playback('playing'), throttle);
+  assert.equal(timers.mock.callCount(), 2);
+  assert.equal(writes.mock.callCount(), 6);
 });

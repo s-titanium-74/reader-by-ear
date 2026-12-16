@@ -7,6 +7,20 @@ export function trackKey(articleId, { part, chunk, text }, settings) {
   return hash([articleId, part, chunk, text, settings]);
 }
 
+export function episodeManifest(details, version, tracks, cachedOnly = false) {
+  const path = cachedOnly ? '/api/cached-audio' : '/api/audio';
+  return {
+    ...details,
+    version,
+    tracks: tracks.map(({ part, chunk, text }, index) => ({
+      part,
+      chunk,
+      text,
+      url: `${path}/${version}/${index}`,
+    })),
+  };
+}
+
 export async function prepareEpisode(article, env, preferences) {
   const articleLanguage = detectLanguage(article.body || article.summary || article.title);
   const requestedLanguage = preferences.summaryLanguage === 'auto' ? articleLanguage : preferences.summaryLanguage;
@@ -14,11 +28,12 @@ export async function prepareEpisode(article, env, preferences) {
   const details = {
     id: article.id,
     title: article.title,
-    body: article.body,
     readerUrl: article.readerUrl,
     summarySource: summary.source,
+    publishedDate: article.publishedDate ?? null,
+    siteName: article.siteName ?? null,
   };
-  if (!summary.text) return { ...details, version: null, tracks: [] };
+  if (!summary.text) return { ...details, body: article.body, version: null, tracks: [] };
 
   const summaryLanguage = summary.source === 'reader' ? detectLanguage(summary.text) : requestedLanguage;
   const settingsFor = language => voiceSettings(language, env, language === 'ja-JP' ? preferences.voiceJa : preferences.voiceEn);
@@ -33,26 +48,27 @@ export async function prepareEpisode(article, env, preferences) {
     }
   }
 
-  const version = await hash(tracks.map(track => track.key));
+  const [version, revision] = await Promise.all([
+    hash(tracks.map(track => track.key)),
+    hash([details, article.body]),
+  ]);
   const sourceKey = `episodes/${version}.json`;
   const existing = await env.AUDIO.head(sourceKey);
-  if (!existing?.customMetadata?.articleId) {
-    await env.AUDIO.put(sourceKey, JSON.stringify({ tracks, partSettings }), {
+  if (existing?.customMetadata?.revision !== revision) {
+    const originalKey = article.body ? `episode-originals/${version}/${revision}.txt` : null;
+    if (originalKey) {
+      await env.AUDIO.put(originalKey, article.body, {
+        onlyIf: { etagDoesNotMatch: '*' },
+        customMetadata: { articleId: article.id },
+      });
+    }
+    await env.AUDIO.put(sourceKey, JSON.stringify({ details, originalKey, tracks, partSettings }), {
       onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: '*' },
-      customMetadata: { articleId: article.id },
+      customMetadata: { articleId: article.id, revision },
     });
   }
 
-  return {
-    ...details,
-    version,
-    tracks: tracks.map(({ part, chunk, text }, index) => ({
-      part,
-      chunk,
-      text,
-      url: `/api/audio/${version}/${index}`,
-    })),
-  };
+  return episodeManifest({ ...details, body: article.body }, version, tracks);
 }
 
 function byteRange(header, size) {
@@ -65,7 +81,7 @@ function byteRange(header, size) {
   return { offset, length: end - offset + 1 };
 }
 
-export async function serveAudio(request, env, version, index) {
+export async function serveAudio(request, env, version, index, cachedOnly = false) {
   const sourceKey = `episodes/${version}.json`;
   const source = await env.AUDIO.get(sourceKey);
   if (!source) throw new RequestError(404, 'This episode is unavailable. Reload the player.');
@@ -75,7 +91,7 @@ export async function serveAudio(request, env, version, index) {
 
   const key = `audio/${track.key}.mp3`;
   let metadata = await env.AUDIO.head(key);
-  if (!metadata && request.method === 'GET') {
+  if (!metadata && request.method === 'GET' && !cachedOnly) {
     const settings = partSettings?.[track.part] ?? legacySettings;
     const synthesize = createSynthesizer(env);
     const { bytes, mediaType } = await synthesize(track.text, settings.language, settings);
