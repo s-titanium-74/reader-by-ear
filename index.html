@@ -65,6 +65,10 @@
         <a id="open-reader" target="_blank" rel="noopener noreferrer" hidden>Open in Reader</a>
         <button id="retry" type="button" hidden>Retry</button>
       </div>
+      <div class="playback-toggles">
+        <label><input id="autoplay" type="checkbox"><span>Autoplay next article</span></label>
+        <label><input id="auto-archive" type="checkbox"><span>Auto-archive finished articles</span></label>
+      </div>
       <p id="status" role="status">Loading Inbox…</p>
       <details id="transcript" class="transcript" hidden>
         <summary><span>Show transcript</span><span>Hide transcript</span></summary>
@@ -88,10 +92,6 @@
       </details>
       <details class="playback-settings">
         <summary>Playback settings</summary>
-        <div class="playback-toggles">
-          <label><input id="autoplay" type="checkbox"> Autoplay next article</label>
-          <label><input id="auto-archive" type="checkbox"> Auto-archive finished articles</label>
-        </div>
         <form id="playback-settings">
           <label for="summary-language">Summary language</label>
           <select id="summary-language">
